@@ -308,7 +308,7 @@ export const voiceAgentsApi = {
     const response = await api.get('/whatsapp-calls/ambience/preview', {
       params: { type: a.type, volume: a.volume, typing: a.typing ? '1' : '0' },
       responseType: 'blob',
-      timeout: 30_000,
+      timeout: 90_000,
     });
     return response.data;
   },

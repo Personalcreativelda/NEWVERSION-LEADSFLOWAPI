@@ -657,6 +657,13 @@ const runPendingMigrations = async () => {
       CREATE INDEX IF NOT EXISTS idx_voice_callbacks_user ON voice_callbacks(user_id, status);
       ALTER TABLE voice_callbacks ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
       CREATE INDEX IF NOT EXISTS idx_voice_callbacks_list ON voice_callbacks((metadata->>'list_id')) WHERE source = 'list';
+      CREATE TABLE IF NOT EXISTS voice_ambience_sounds (
+        name        VARCHAR(30) PRIMARY KEY,
+        version     INTEGER NOT NULL,
+        sample_rate INTEGER NOT NULL,
+        pcm         BYTEA NOT NULL,
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
       CREATE TABLE IF NOT EXISTS voice_tools (
         name        VARCHAR(60) PRIMARY KEY,
         tool_id     VARCHAR(120) NOT NULL,

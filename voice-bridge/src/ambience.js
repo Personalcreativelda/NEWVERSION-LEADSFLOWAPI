@@ -1,4 +1,5 @@
-// Som de fundo das chamadas, gerado em tempo real (sem ficheiros nem direitos de autor):
+// Som de fundo das chamadas. Usa as gravações realistas (ambience-sounds.js: geradas uma vez com os efeitos
+// sonoros do ElevenLabs e servidas pela API) quando existem; sem elas, este som sintetizado em tempo real:
 //
 //   sala         "ar" de sala (ruído castanho suave) — tira o silêncio digital
 //   escritorio   sala + murmúrio de vozes ao longe + teclado distante de vez em quando
@@ -8,6 +9,8 @@
 // E "teclado": cliques de teclas enquanto o agente usa uma ação (ver horários, marcar…),
 // como uma pessoa a escrever no computador. Tudo a 48 kHz mono, em amostras float (-1..1).
 // O fundo baixa quando o agente fala (nunca tapa a voz).
+
+import { getSound } from './ambience-sounds.js';
 
 export const AMBIENCE_TYPES = ['none', 'sala', 'escritorio', 'atendimento', 'cafe'];
 const RATE = 48000;
@@ -141,6 +144,12 @@ export class Ambience {
     this.farKeysLeft = Math.floor(RATE * 3);
     this.keys = keyboard(rand, 0.2);
     this.clink = t === 'cafe' ? clinks(rand, 0.03) : null;
+    // Gravações realistas (quando a API já as tem): substituem o som sintetizado
+    this.bed = t !== 'none' ? getSound(t) : null;
+    this.bedPos = this.bed ? Math.floor(rand() * this.bed.length) : 0;
+    this.keysLoop = this.typing ? getSound('teclado') : null;
+    this.keysPos = this.keysLoop ? Math.floor(rand() * this.keysLoop.length) : 0;
+    this.keysEnv = 0;
   }
 
   get active() {
@@ -157,7 +166,10 @@ export class Ambience {
     for (let i = 0; i < n; i++) {
       this.duck += (targetDuck - this.duck) * 0.0005;
       let s = 0;
-      if (this.type !== 'none') {
+      if (this.bed) {
+        s += this.bed[this.bedPos] * this.duck;
+        this.bedPos = (this.bedPos + 1) % this.bed.length;
+      } else if (this.type !== 'none') {
         // "Ar" de sala: ruído castanho suave
         this.brown = (this.brown + (this.rand() * 2 - 1) * 0.02) * 0.995;
         s += this.brown * 0.028;
@@ -172,7 +184,14 @@ export class Ambience {
         if (this.clink) s += this.clink();
         s *= this.duck;
       }
-      if (this.typing) s += this.keys(typingNow);
+      if (this.keysLoop) {
+        // Teclado gravado: entra em ~30 ms e sai em ~150 ms
+        this.keysEnv += ((typingNow ? 1 : 0) - this.keysEnv) * (typingNow ? 0.0007 : 0.00014);
+        if (this.keysEnv > 0.001) {
+          s += this.keysLoop[this.keysPos] * this.keysEnv;
+          this.keysPos = (this.keysPos + 1) % this.keysLoop.length;
+        }
+      } else if (this.typing) s += this.keys(typingNow);
       out[i] = s * this.gain;
     }
     return out;

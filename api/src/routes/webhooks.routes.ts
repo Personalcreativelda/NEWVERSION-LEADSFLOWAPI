@@ -30,6 +30,7 @@ import { applyWhatsAppEvent, quotedForIncoming } from '../services/whatsapp-even
 import { isBridgeRequest, whatsappCallsService } from '../services/whatsapp-calls.service';
 import { cloudChannelForNumber } from '../services/channels.service';
 import { runVoiceTool } from '../services/voice-tools.service';
+import { ambienceSound } from '../services/ambience-sounds.service';
 import { channelHealthService } from '../services/channel-health.service';
 import { whatsappCoexistenceService } from '../services/whatsapp-coexistence.service';
 import { applyCloudStatus } from '../services/cloud-status.service';
@@ -70,6 +71,19 @@ router.post('/voice-bridge/tool', async (req, res) => {
   if (!isBridgeRequest(req.headers.authorization)) return res.sendStatus(401);
   const { callId, tool, parameters } = req.body || {};
   res.json(await runVoiceTool(String(callId || ''), String(tool || ''), parameters || {}));
+});
+// Ponte de voz: som de fundo gravado (PCM 16 bits; X-Sample-Rate). Gerado uma vez na primeira vez.
+router.get('/voice-bridge/ambience/:name', async (req, res) => {
+  if (!isBridgeRequest(req.headers.authorization)) return res.sendStatus(401);
+  try {
+    const sound = await ambienceSound(String(req.params.name || ''));
+    if (!sound) return res.sendStatus(404);
+    res.set({ 'Content-Type': 'application/octet-stream', 'X-Sample-Rate': String(sound.rate), 'Content-Length': String(sound.pcm.length) });
+    res.end(sound.pcm);
+  } catch (err: any) {
+    console.error('[VoiceBridge] Som de fundo:', err?.message);
+    res.sendStatus(500);
+  }
 });
 const conversationsService = new ConversationsService();
 const whatsappService = new WhatsAppService();

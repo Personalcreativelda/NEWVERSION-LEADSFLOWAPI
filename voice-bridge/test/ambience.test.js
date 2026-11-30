@@ -47,3 +47,30 @@ test('pré-visualização em WAV', () => {
   assert.ok(wav.length > 48000 * 2 * 7, '8 segundos');
   assert.equal(FRAME_SAMPLES, 960);
 });
+
+test('sons gravados: laço sem corte, nivelado e usado em vez do sintetizado', async () => {
+  const { prepareLoop, setSound, configureSounds, loadSound } = await import('../src/ambience-sounds.js');
+  // 4 s de "murmúrio" a 24 kHz → 48 kHz, 1 s fundido no início
+  const src = new Int16Array(24000 * 4);
+  for (let i = 0; i < src.length; i++) src[i] = Math.round(3000 * Math.sin(i / 7) + 2000 * Math.sin(i / 3.1));
+  const loop = prepareLoop(src, 24000, 0.016);
+  assert.equal(loop.length, 48000 * 3, '4 s menos 1 s de fusão');
+  assert.ok(Math.abs(rms(loop) - 0.016) < 0.004, `nivelado (${rms(loop).toFixed(4)})`);
+  const jump = Math.abs(loop[0] - loop[loop.length - 1]);
+  assert.ok(jump < 0.02, `volta sem corte (${jump.toFixed(4)})`);
+
+  setSound('escritorio', loop);
+  const amb = new Ambience({ type: 'escritorio', seed: 3 });
+  assert.equal(amb.bed, loop, 'usa a gravação');
+  assert.ok(rms(amb.frame(48000)) > 0.008, 'ouve-se');
+
+  // Teclado gravado só durante as ações
+  setSound('teclado', loop);
+  const keys = new Ambience({ type: 'none', typing: true, seed: 3 });
+  assert.equal(rms(keys.frame(48000, { typingNow: false })), 0);
+  assert.ok(rms(keys.frame(48000, { typingNow: true })) > 0.005);
+
+  // API indisponível: não rebenta (fica o sintetizado)
+  configureSounds({ url: 'http://127.0.0.1:9', token: 't' });
+  assert.equal(await loadSound('cafe'), null);
+});

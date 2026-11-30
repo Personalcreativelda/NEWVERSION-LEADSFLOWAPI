@@ -15,6 +15,7 @@
 import http from 'node:http';
 import { CallSession } from './call-session.js';
 import { AMBIENCE_TYPES, preview as previewAmbience } from './ambience.js';
+import { configureSounds, prepareSounds, prewarmSounds } from './ambience-sounds.js';
 
 const PORT = Number(process.env.PORT || 8090);
 const TOKEN = process.env.BRIDGE_TOKEN || '';
@@ -24,6 +25,9 @@ const PORT_MAX = Number(process.env.RTC_PORT_MAX || 10100);
 const CALLBACK_URL = process.env.API_CALLBACK_URL || '';
 // Ferramentas dos agentes (marcar, mover o lead…): por omissão o mesmo endereço da API + /tool
 const TOOL_URL = process.env.API_TOOL_URL || (CALLBACK_URL ? `${CALLBACK_URL.replace(/\/$/, '')}/tool` : '');
+// Sons de fundo gravados: a API serve-os (gera-os uma vez com o ElevenLabs)
+const SOUNDS_URL = process.env.AMBIENCE_SOUNDS_URL || (CALLBACK_URL ? `${CALLBACK_URL.replace(/\/$/, '')}/ambience` : '');
+configureSounds({ url: SOUNDS_URL, token: TOKEN });
 const MAX_CALLS = Number(process.env.MAX_CONCURRENT_CALLS || 20);
 const MAX_BODY = 256 * 1024;
 
@@ -103,9 +107,9 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/ambience/preview') {
     const type = url.searchParams.get('type') || 'escritorio';
     if (!AMBIENCE_TYPES.includes(type)) return send(res, 400, { error: 'tipo inválido' });
-    const wav = previewAmbience({
-      type, volume: url.searchParams.get('volume') || 'medio', typing: url.searchParams.get('typing') === '1', seconds: 8,
-    });
+    const typing = url.searchParams.get('typing') === '1';
+    await prepareSounds({ type, typing }, 60_000).catch(() => {});
+    const wav = previewAmbience({ type, volume: url.searchParams.get('volume') || 'medio', typing, seconds: 8 });
     res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': wav.length });
     return res.end(wav);
   }
@@ -138,6 +142,7 @@ const server = http.createServer(async (req, res) => {
       if (!callId || !signedUrl) return send(res, 400, { error: 'callId e signedUrl são obrigatórios' });
       if (calls.has(callId)) return send(res, 409, { error: 'Chamada já existe' });
       if (calls.size >= MAX_CALLS) return send(res, 503, { error: 'Demasiadas chamadas em simultâneo' });
+      await prepareSounds(body.ambience).catch(() => {});
       const session = newSession(callId, body);
       try {
         return send(res, 200, { sdp: await session.offer() });
@@ -155,6 +160,7 @@ const server = http.createServer(async (req, res) => {
       if (calls.has(callId)) return send(res, 409, { error: 'Chamada já existe' });
       if (calls.size >= MAX_CALLS) return send(res, 503, { error: 'Demasiadas chamadas em simultâneo' });
 
+      await prepareSounds(body.ambience).catch(() => {});
       const session = newSession(callId, body);
       try {
         const answer = await session.answer(sdp);
@@ -211,6 +217,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
+  // Sons de fundo prontos antes das chamadas (a API gera os que faltarem, uma única vez)
+  setTimeout(() => { void prewarmSounds().catch(() => {}); }, 5000).unref();
   console.log(`[bridge] A ouvir na porta ${PORT}; UDP ${PORT_MIN}-${PORT_MAX}; IP público ${PUBLIC_IP || '(não definido)'}`);
 });
 

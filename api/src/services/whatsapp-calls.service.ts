@@ -141,7 +141,7 @@ export async function ambiencePreview(input: any): Promise<Buffer> {
   const qs = new URLSearchParams({ type: a.type, volume: a.volume, typing: a.typing ? '1' : '0' });
   const res = await fetch(`${bridgeUrl()}/ambience/preview?${qs}`, {
     headers: { Authorization: `Bearer ${bridgeToken()}` },
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: AbortSignal.timeout(80_000) // a primeira vez o som é gerado,
   });
   if (!res.ok) throw new WhatsAppCallError('Não foi possível gerar o som de fundo', 502);
   return Buffer.from(await res.arrayBuffer());
