@@ -18,11 +18,14 @@ interface Props {
   onStarted: () => void;
   /** Abrir "Ligar a uma lista" */
   onList?: () => void;
+  /** Aberto a partir de uma conversa: número do cliente e número da empresa já escolhidos */
+  initialTo?: string;
+  initialChannelId?: string;
 }
 
 const DEFAULT_PERMISSION_TEXT = 'Podemos ligar-lhe pelo WhatsApp?';
 
-export function CallModal({ open, onOpenChange, state, onStarted, onList }: Props) {
+export function CallModal({ open, onOpenChange, state, onStarted, onList, initialTo, initialChannelId }: Props) {
   const numbers = state.channels.filter((c) => c.enabled && c.voice_agent_id);
   const agents = state.agents.filter((a) => a.ready);
   const [channelId, setChannelId] = useState('');
@@ -37,12 +40,12 @@ export function CallModal({ open, onOpenChange, state, onStarted, onList }: Prop
 
   useEffect(() => {
     if (!open) return;
-    const ch = numbers[0];
+    const ch = numbers.find((n) => n.id === initialChannelId) || numbers[0];
     setChannelId(ch?.id || '');
     const agent = agents.find((a) => a.id === ch?.voice_agent_id) || agents[0];
     setAgentId(agent?.id || '');
     setGreeting(agent?.greeting || '');
-    setTo('');
+    setTo(initialTo || '');
     setPurpose('');
     setNeedsPermission(null);
     setPermissionText(DEFAULT_PERMISSION_TEXT);

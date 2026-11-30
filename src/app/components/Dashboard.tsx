@@ -80,6 +80,7 @@ import { AlertTriangle, CheckCircle2, CopyX, MailX, LayoutDashboard, Users, Mess
 import { PageHeader, PageAction, PageFab } from './base/PageHeader';
 import { motion } from 'motion/react';
 import { ServerStatusBanner } from './base/ServerStatusBanner';
+import { IncomingHumanCall } from './voice-agents/IncomingHumanCall';
 import { SERVER_BACK_EVENT, checkServerNow } from '../lib/serverStatus';
 import { PullToRefresh } from './base/PullToRefresh';
 import { LatestLeads } from './dashboard/LatestLeads';
@@ -1713,6 +1714,8 @@ export default function Dashboard({ user, onLogout, onUserUpdate, onRefreshUser,
           />
 
           <ServerStatusBanner />
+          {/* Agente de voz passou a chamada a uma pessoa: popup em qualquer página */}
+          <IncomingHumanCall />
 
           {/* Main Content */}
           <main className={`flex-1 min-w-0 ${

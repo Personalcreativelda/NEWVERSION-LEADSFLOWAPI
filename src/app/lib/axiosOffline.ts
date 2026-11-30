@@ -26,14 +26,16 @@ export function withOfflineCache(api: AxiosInstance): AxiosInstance {
       reportServerUp();
       // Ficheiros (áudio, documentos) não vão para a cópia offline: só os dados JSON
       const binary = response.config.responseType === 'blob' || response.config.responseType === 'arraybuffer';
-      if (isGet(response.config.method) && !binary) void saveCachedResponse(api.getUri(response.config), response.data);
+      // noOffline: dados ao vivo (ex.: cliente à espera numa chamada) nunca vêm de uma cópia antiga
+      const live = (response.config as { noOffline?: boolean }).noOffline;
+      if (isGet(response.config.method) && !binary && !live) void saveCachedResponse(api.getUri(response.config), response.data);
       return response;
     },
     async (error: AxiosError) => {
       if (!isServerDownError(error)) return Promise.reject(error);
 
       const config = error.config;
-      if (config && isGet(config.method)) {
+      if (config && isGet(config.method) && !(config as { noOffline?: boolean }).noOffline) {
         const cached = await loadCachedResponse(api.getUri(config));
         if (cached) {
           reportServerDown(cached.savedAt);

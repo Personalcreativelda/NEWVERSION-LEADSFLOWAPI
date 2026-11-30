@@ -12,6 +12,7 @@ import { timingSafeEqual } from 'crypto';
 import { query } from '../database/connection';
 import { callAllowance, callerBlocked, notifyUsageThresholds } from './voice-usage.service';
 import { notificationsService } from './notifications.service';
+import { getWebSocketService } from './websocket.service';
 import { cloudChannelForNumber } from './channels.service';
 import { releaseWaitingCallbacks, retryIfUnanswered } from './voice-followup.service';
 import { cloudRecipient, sendCloudTemplate } from './whatsapp-cloud.service';
@@ -668,6 +669,7 @@ export class WhatsAppCallsService {
   async onBridgeEnded(result: any): Promise<void> {
     const row = await callRow(String(result?.callId || ''));
     if (!row) return;
+    if (parse(row.metadata).human_requested_at) getWebSocketService()?.emitToUser(row.user_id, 'voice:human_done', { callId: row.id });
     const lines = Array.isArray(result.transcript)
       ? result.transcript.map((t: any) => `${t.role === 'agent' ? 'Agente' : 'Cliente'}: ${t.message}`).join('\n')
       : null;
@@ -991,6 +993,19 @@ export const whatsappCallsService = new WhatsAppCallsService();
  * Uma pessoa da equipa entra numa chamada em curso pelo LeadsFlow (WebRTC do navegador/app → ponte).
  * O cliente fica na mesma chamada e no mesmo número; o agente sai quando o áudio da pessoa liga.
  */
+/** Clientes em linha à espera de uma pessoa (popup ao abrir o LeadsFlow) */
+export async function waitingHumanCalls(userId: string) {
+  return (await query(
+    `SELECT id AS "callId", phone_number AS phone, metadata->>'caller_name' AS name, metadata->>'human_reason' AS reason
+       FROM voice_agent_calls
+      WHERE user_id = $1 AND status = 'answered' AND metadata->>'source' = 'whatsapp_call'
+        AND metadata ? 'human_requested_at' AND NOT (metadata ? 'human_joined_at')
+        AND created_at > NOW() - INTERVAL '40 minutes'
+      ORDER BY created_at DESC LIMIT 5`,
+    [userId],
+  )).rows;
+}
+
 export async function joinCall(userId: string, callId: string, sdp: string): Promise<{ sdp: string }> {
   if (!bridgeConfigured()) throw new WhatsAppCallError('Ainda não disponível', 403);
   if (!/^v=0/.test(String(sdp || '')) || sdp.length > 20000) throw new WhatsAppCallError('Pedido inválido');
@@ -1007,6 +1022,7 @@ export async function joinCall(userId: string, callId: string, sdp: string): Pro
     `UPDATE voice_agent_calls SET metadata = metadata || $2::jsonb WHERE id = $1`,
     [row.id, JSON.stringify({ human_joined_at: new Date().toISOString(), human_user_id: userId })],
   );
+  getWebSocketService()?.emitToUser(row.user_id, 'voice:human_done', { callId: row.id });
   return { sdp: String(answer.sdp || '') };
 }
 

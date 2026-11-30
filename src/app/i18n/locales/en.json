@@ -5298,5 +5298,8 @@
  "Pedir autorização para ligar": "Ask permission to call",
  "Ligar sobre um pedido": "Call about an order",
  "Seguimento de interesse": "Interest follow-up",
- "Lembrete de marcação": "Appointment reminder"
+ "Lembrete de marcação": "Appointment reminder",
+ "Cliente à espera": "Customer waiting",
+ "Agora não": "Not now",
+ "passou a chamada": "handed over the call"
 }

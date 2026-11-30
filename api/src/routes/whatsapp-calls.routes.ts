@@ -22,7 +22,7 @@ import { requireAuth } from '../middleware/auth.middleware';
 import { query } from '../database/connection';
 import { getUserProfile } from '../services/users.service';
 import {
-  AGENT_PROMPT_VERSION, LANGUAGES, ManagedAgentInput, refreshTeammates, WhatsAppCallError, bridgeConfigured, callRecording, callsEnabled, hangupCall, joinCall, readAmbience, ambiencePreview, createManagedAgent,
+  AGENT_PROMPT_VERSION, LANGUAGES, ManagedAgentInput, refreshTeammates, WhatsAppCallError, bridgeConfigured, callRecording, callsEnabled, hangupCall, joinCall, waitingHumanCalls, readAmbience, ambiencePreview, createManagedAgent,
   deleteManagedAgent, listVoices, setNumberCalling, updateManagedAgent,
 } from '../services/whatsapp-calls.service';
 import { whatsappCallsService } from '../services/whatsapp-calls.service';
@@ -255,6 +255,15 @@ router.delete('/lists/:id', async (req: any, res) => {
     res.json(await cancelCallList(req.user.id, String(req.params.id)));
   } catch (err: any) {
     fail(res, err, 'cancelar lista');
+  }
+});
+
+// Clientes à espera de uma pessoa (o popup pergunta ao abrir o LeadsFlow e ao voltar a ligação)
+router.get('/waiting', async (req: any, res) => {
+  try {
+    res.json(await waitingHumanCalls(req.user.id));
+  } catch (err: any) {
+    fail(res, err, 'à espera');
   }
 });
 

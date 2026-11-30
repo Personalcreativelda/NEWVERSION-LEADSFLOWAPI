@@ -341,6 +341,9 @@ Há um emulador `Medium_Phone_API_37.0`.
   navegador/app) → `POST /api/whatsapp-calls/calls/:id/join` → ponte `/calls/:id/human` (`human-leg.js`). O agente só sai quando o áudio da
   pessoa liga; voz do cliente → pessoa (Opus reencaminhado), voz da pessoa → cliente (misturada com o som de fundo). O cliente fica na mesma
   chamada e no mesmo número. Se a pessoa sair, a chamada termina (`human_left` → terminate na Meta).
+  Popup "Cliente à espera" em qualquer página (`IncomingHumanCall`, montado no Dashboard): WebSocket `voice:human_request` /
+  `voice:human_done` e `GET /api/whatsapp-calls/waiting` ao abrir/voltar a ligação (com `noOffline`: nunca de uma cópia antiga).
+  Na conversa do WhatsApp Business com agente a atender, o cabeçalho tem "Ligar com agente" (`ChatCallButton` → `CallModal` preenchido).
 - Listas de chamadas (`services/voice-call-lists.service.ts`, `CallListModal`): números colados/CSV ou leads por etiqueta/etapa (até 1000) →
   `voice_callbacks` com `source = 'list'` e `metadata` (list_id, primeira frase com {nome}, pedido de autorização). O trabalhador liga UMA de
   cada vez por conta; sem autorização envia o pedido (mensagem com a janela aberta; fora dela o modelo aprovado com `call_permission_request`,

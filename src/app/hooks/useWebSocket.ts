@@ -35,6 +35,10 @@ interface UseWebSocketOptions {
     onNewConversation?: (data: { conversationId: string; conversation?: any; timestamp: string }) => void;
     onReconnect?: () => void; // Callback when reconnected
     onCampaignStats?: (data: { campaignId: string; stats: any; progress: { sent: number; failed: number; total: number } }) => void;
+    /** Agente de voz pediu uma pessoa (cliente em linha à espera) */
+    onVoiceHumanRequest?: (data: { callId: string; name: string | null; phone: string; reason: string | null; agentName?: string }) => void;
+    /** Alguém atendeu ou a chamada acabou */
+    onVoiceHumanDone?: (data: { callId: string }) => void;
 }
 
 /** Evento do servidor → callback correspondente */
@@ -51,6 +55,8 @@ const EVENTS: Record<string, keyof UseWebSocketOptions> = {
     ai_task_created: 'onAiTaskCreated',
     lead_value_update: 'onLeadValueUpdate',
     'campaign:stats': 'onCampaignStats',
+    'voice:human_request': 'onVoiceHumanRequest',
+    'voice:human_done': 'onVoiceHumanDone',
 };
 
 type ConnState = { isConnected: boolean; error: string | null };

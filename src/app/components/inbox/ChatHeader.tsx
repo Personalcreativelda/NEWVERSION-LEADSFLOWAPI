@@ -27,6 +27,7 @@ import {
     PinOff,
 } from 'lucide-react';
 import { BrandIcon, brandForChannel } from '../base/BrandIcon';
+import { ChatCallButton } from '../voice-agents/ChatCallButton';
 
 interface ChatHeaderProps {
     conversation: ConversationWithDetails;
@@ -304,7 +305,17 @@ export function ChatHeader({ conversation, onBack, onEditLead, onDeleteConversat
                             )}
                         </div>
 
-                        <button 
+                        {/* Ligar com o agente de voz (WhatsApp Business com agente a atender) */}
+                        {!isGroup && (
+                            <ChatCallButton
+                                channelId={conversation.channel_id}
+                                channelType={channelType}
+                                remoteJid={conversation.remote_jid}
+                                phone={conversation.contact?.phone}
+                            />
+                        )}
+
+                        <button
                             onClick={() => setShowSearch(true)}
                             className="p-2 rounded-lg text-muted-foreground hover:bg-muted/50 transition-all"
                             title="Pesquisar"

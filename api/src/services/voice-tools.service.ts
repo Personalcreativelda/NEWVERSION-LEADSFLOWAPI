@@ -608,6 +608,11 @@ export async function runVoiceTool(callKey: string, tool: string, params: any): 
           { leadId: ctx.leadId, conversationId: ctx.conversationId, callId: ctx.callId },
           { actionUrl: live ? '/dashboard/voice-agents' : '/dashboard/inbox', priority: 'high' },
         ).catch(() => {});
+        if (live) {
+          getWebSocketService()?.emitToUser(ctx.userId, 'voice:human_request', {
+            callId: ctx.callId, name: ctx.leadName, phone: ctx.phone, reason: why, agentName: ctx.agentName,
+          });
+        }
         if (!live) return ok('A equipa foi avisada e vai contactar o cliente. Diz-lhe isso.');
         return {
           ...ok('A equipa foi chamada para esta chamada. Diz ao cliente, numa frase curta, que vais passar a um colega e que aguarde um momento na linha. Depois fica em silêncio até alguém entrar.'),

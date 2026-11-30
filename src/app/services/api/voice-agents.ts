@@ -287,6 +287,12 @@ export const voiceAgentsApi = {
     return response.data;
   },
 
+  /** Clientes em linha à espera de uma pessoa da equipa */
+  async waitingHuman(): Promise<{ callId: string; name: string | null; phone: string; reason: string | null }[]> {
+    const response = await api.get('/whatsapp-calls/waiting', { noOffline: true } as any);
+    return response.data;
+  },
+
   /** Lista de números para o agente ligar */
   async createCallList(input: CallListInput): Promise<{ list_id: string; added: number; skipped: number; invalid: number }> {
     const response = await api.post('/whatsapp-calls/lists', input, { timeout: 60_000 });
