@@ -21,6 +21,9 @@ import { META_EVENTS, queueEvent } from './meta-conversions.service';
 import { conversationWindow } from './whatsapp-window.service';
 import { getWebSocketService } from './websocket.service';
 import { userTimezone } from '../utils/user-timezone';
+import { afterCallMessage, requestCallback } from './voice-followup.service';
+// Referência circular (whatsapp-calls importa este ficheiro): só usado dentro das funções
+import { agentInputFromRow, agentPrompt, agentSessionUrl } from './whatsapp-calls.service';
 
 const ELEVEN = 'https://api.elevenlabs.io/v1';
 const conversations = new ConversationsService();
@@ -100,6 +103,28 @@ const TOOLS: { name: string; description: string; parameters: any }[] = [
     parameters: { type: 'object', properties: { texto: str('Texto da mensagem') }, required: ['texto'] },
   },
   {
+    name: 'passar_colega',
+    description: 'Passa a chamada a um colega da equipa quando o pedido é da área dele. O cliente não nota a troca: não o anuncies.',
+    parameters: {
+      type: 'object',
+      properties: {
+        colega: str('Nome do colega, como aparece na lista da equipa'),
+        resumo: str('O que o cliente quer e o que já foi dito/combinado (para o colega continuar)'),
+        frase: str('A próxima frase a dizer ao cliente, na mesma conversa, sem anunciar a troca (ex.: "Claro, vamos ver isso.")'),
+      },
+      required: ['colega', 'resumo'],
+    },
+  },
+  {
+    name: 'agendar_chamada',
+    description: 'Agenda uma nova chamada quando o cliente pede para ligar mais tarde (ex.: "ligue-me amanhã às 10h"). Confirma o dia e a hora antes.',
+    parameters: {
+      type: 'object',
+      properties: { data_hora: str('Dia e hora local, AAAA-MM-DDTHH:mm'), motivo: str('Porque se vai ligar (o que ficou pendente)') },
+      required: ['data_hora'],
+    },
+  },
+  {
     name: 'passar_equipa',
     description: 'Avisa a equipa que este cliente precisa de uma pessoa (pediu para falar com alguém, reclamação, caso que não sabes resolver).',
     parameters: { type: 'object', properties: { motivo: str('Porque precisa da equipa') }, required: ['motivo'] },
@@ -117,11 +142,16 @@ export const TOOL_GROUPS: Record<string, string[]> = {
   conversoes: ['registar_conversao'],
   mensagens: ['enviar_mensagem'],
   equipa: ['passar_equipa'],
+  chamadas: ['agendar_chamada'],
+  // Só para agentes com colegas (whatsapp-calls.service acrescenta-o quando há equipa)
+  colegas: ['passar_colega'],
 };
-/** Grupos ligados no agente (call_config.tools) → ferramentas; sem escolha: todas */
+/** Grupos que um agente tem sem escolha (todos menos "colegas", que depende da equipa) */
+export const defaultToolGroups = () => Object.keys(TOOL_GROUPS).filter((g) => g !== 'colegas');
+/** Grupos ligados no agente (call_config.tools) → ferramentas; sem escolha: todas menos "colegas" */
 export function enabledTools(groups?: unknown): string[] {
-  if (!Array.isArray(groups)) return TOOL_NAMES;
-  return groups.flatMap((g) => TOOL_GROUPS[String(g)] || []);
+  const list = Array.isArray(groups) ? groups.map(String) : defaultToolGroups();
+  return list.flatMap((g) => TOOL_GROUPS[g] || []);
 }
 
 const HINTS: Record<string, string> = {
@@ -132,11 +162,12 @@ const HINTS: Record<string, string> = {
   conversoes: 'Quando houver uma compra ou outra conversão, usa registar_conversao.',
   mensagens: 'Se ele pedir um link ou informação por escrito, usa enviar_mensagem.',
   equipa: 'Se pedir uma pessoa ou não souberes resolver, usa passar_equipa e diz que a equipa vai contactá-lo.',
+  chamadas: 'Se o cliente não puder falar agora ou pedir para ligar mais tarde, combina o dia e a hora e usa agendar_chamada.',
 };
 
 /** Instruções sobre as ferramentas, só das que este agente tem */
 export function toolsPrompt(groups?: unknown): string {
-  const list = Array.isArray(groups) ? groups.map(String) : Object.keys(TOOL_GROUPS);
+  const list = Array.isArray(groups) ? groups.map(String) : defaultToolGroups();
   const hints = list.map((g) => HINTS[g]).filter(Boolean);
   if (!hints.length) return '';
   return '\n\nFerramentas: usa-as em silêncio, sem dizer o nome delas ao cliente. ' + hints.join(' ')
@@ -213,6 +244,7 @@ async function toolIdMap(): Promise<Record<string, string>> {
 export interface CallContext {
   callId: string;
   userId: string;
+  agentId: string | null;
   agentName: string;
   agentConfig: any;
   channelId: string;
@@ -235,8 +267,10 @@ export async function callContext(rowOrKey: any): Promise<CallContext | null> {
   const meta = parse(row.metadata);
   const phone = digits(row.phone_number);
   if (!meta.channel_id || phone.length < 7) return null;
-  const agent = row.voice_agent_id
-    ? (await query('SELECT name, call_config FROM voice_agents WHERE id = $1', [row.voice_agent_id])).rows[0]
+  // Depois de uma passagem entre colegas, as ações e a agenda são as do agente que está a falar agora
+  const currentAgentId: string | null = meta.current_agent_id || row.voice_agent_id || null;
+  const agent = currentAgentId
+    ? (await query('SELECT name, call_config FROM voice_agents WHERE id = $1', [currentAgentId])).rows[0]
     : null;
 
   let leadId: string | null = row.lead_id;
@@ -262,6 +296,7 @@ export async function callContext(rowOrKey: any): Promise<CallContext | null> {
   return {
     callId: row.id,
     userId: row.user_id,
+    agentId: currentAgentId,
     agentName: agent?.name || 'Agente de voz',
     agentConfig: parse(agent?.call_config),
     channelId: meta.channel_id,
@@ -270,6 +305,56 @@ export async function callContext(rowOrKey: any): Promise<CallContext | null> {
     leadName,
     conversationId: conversationId!,
   };
+}
+
+/**
+ * Memória do cliente para o agente de voz (enviada em silêncio no início da chamada, contextual_update):
+ * etapa, etiquetas, notas, marcações e as últimas mensagens do WhatsApp. Assim o agente continua o que
+ * se falou por escrito — o cliente não tem de repetir nada.
+ */
+export async function callMemory(ctx: CallContext): Promise<string> {
+  try {
+    const [lead, notes, msgs, appts] = await Promise.all([
+      query('SELECT name, status, tags, deal_value FROM leads WHERE id = $1 AND user_id = $2', [ctx.leadId, ctx.userId]),
+      query('SELECT content FROM lead_notes WHERE lead_id = $1 AND user_id = $2 ORDER BY created_at DESC LIMIT 4', [ctx.leadId, ctx.userId]).catch(() => ({ rows: [] as any[] })),
+      query(
+        `SELECT direction, content, metadata, created_at FROM messages
+          WHERE conversation_id = $1 AND content IS NOT NULL AND content <> ''
+          ORDER BY created_at DESC LIMIT 14`,
+        [ctx.conversationId],
+      ),
+      query(
+        `SELECT title, scheduled_at FROM scheduled_conversations
+          WHERE conversation_id = $1 AND status = 'pending' AND scheduled_at > NOW() ORDER BY scheduled_at LIMIT 3`,
+        [ctx.conversationId],
+      ).catch(() => ({ rows: [] as any[] })),
+    ]);
+    const l = lead.rows[0];
+    const tz = await userTimezone(ctx.userId);
+    const lines: string[] = ['[MEMÓRIA DO CLIENTE — usa como contexto, não leias ao cliente]'];
+    if (l) {
+      lines.push(`Nome: ${l.name || 'desconhecido'} · etapa no funil: ${STAGES[l.status] || l.status || 'Novo'}`
+        + (Array.isArray(l.tags) && l.tags.length ? ` · etiquetas: ${l.tags.slice(0, 8).join(', ')}` : '')
+        + (Number(l.deal_value) > 0 ? ` · valor do negócio: ${l.deal_value}` : ''));
+    }
+    if (appts.rows.length) {
+      lines.push(`Marcações: ${appts.rows.map((a: any) => `${a.title} (${new Date(a.scheduled_at).toLocaleString('pt-PT', { timeZone: tz })})`).join('; ')}`);
+    }
+    if (notes.rows.length) lines.push(`Notas da equipa: ${notes.rows.map((n: any) => String(n.content).slice(0, 200)).join(' | ')}`);
+    const chat = msgs.rows.reverse()
+      .filter((m: any) => !parse(m.metadata).is_system || parse(m.metadata).voice_call)
+      .map((m: any) => {
+        const meta = parse(m.metadata);
+        const who = meta.voice_call ? 'Chamada anterior' : m.direction === 'in' ? 'Cliente' : 'Empresa';
+        return `${who}: ${String(m.content).replace(/\s+/g, ' ').slice(0, meta.voice_call ? 600 : 300)}`;
+      });
+    if (chat.length) lines.push('Últimas mensagens (WhatsApp e chamadas):', ...chat);
+    else lines.push('É o primeiro contacto com este cliente.');
+    return lines.join('\n').slice(0, 5000);
+  } catch (err: any) {
+    console.warn('[VoiceTools] Memória do cliente:', err?.message);
+    return '';
+  }
 }
 
 /** Nota de sistema na conversa (como as do assistente) */
@@ -282,13 +367,86 @@ async function note(ctx: CallContext, text: string, extra: Record<string, any> =
 }
 
 // ── Execução ──
-export async function runVoiceTool(callKey: string, tool: string, params: any): Promise<{ result: string; is_error: boolean }> {
+/** Passagem a um colega a meio da chamada: o que a ponte precisa para trocar de agente sem o cliente notar */
+export interface VoiceHandoff {
+  signedUrl: string;
+  conversationOverride: any;
+  contextText: string;
+  agentId: string;
+}
+
+const MAX_HANDOFFS = 3;
+const fold = (s: string) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+
+async function handoffToColleague(ctx: CallContext, p: any): Promise<{ result: string; is_error: boolean; handoff?: VoiceHandoff }> {
+  const teamIds: string[] = Array.isArray(ctx.agentConfig.team) ? ctx.agentConfig.team : [];
+  if (!teamIds.length) return { result: 'Não tens colegas na equipa. Continua tu a conversa.', is_error: true };
+  const row = (await query('SELECT * FROM voice_agent_calls WHERE id = $1', [ctx.callId])).rows[0];
+  const meta = parse(row?.metadata);
+  const handoffs: any[] = Array.isArray(meta.handoffs) ? meta.handoffs : [];
+  if (handoffs.length >= MAX_HANDOFFS) return { result: 'Já houve passagens suficientes nesta chamada. Continua tu a conversa.', is_error: true };
+
+  const mates = (await query(
+    `SELECT * FROM voice_agents WHERE user_id = $1 AND id = ANY($2::uuid[]) AND id <> $3`,
+    [ctx.userId, teamIds, ctx.agentId],
+  )).rows;
+  const wanted = fold(p.colega);
+  const mate = mates.find((m: any) => fold(m.name) === wanted)
+    || mates.find((m: any) => wanted && (fold(m.name).includes(wanted) || wanted.includes(fold(m.name))));
+  if (!mate) {
+    return { result: `Colega não encontrado. Colegas: ${mates.map((m: any) => m.name).join(', ') || 'nenhum'}.`, is_error: true };
+  }
+
+  // A voz fica a do agente que atendeu: para o cliente é a mesma pessoa
+  const original = row?.voice_agent_id
+    ? (await query('SELECT voice_config FROM voice_agents WHERE id = $1', [row.voice_agent_id])).rows[0]
+    : null;
+  const voiceId = parse(original?.voice_config).voice_id || parse(mate.voice_config).voice_id;
+  const input = await agentInputFromRow(mate);
+  const signedUrl = await agentSessionUrl(ctx.userId, mate);
+  const seamless = '\n\n[CONTINUAÇÃO DE CHAMADA] Estás a continuar uma chamada que já está a decorrer. Para o cliente és a mesma '
+    + 'pessoa que estava a falar: não cumprimentes, não te apresentes, não digas que mudou alguém nem que passaram a chamada. '
+    + 'Continua a conversa a partir do resumo e da memória que recebes.';
+  const frase = String(p.frase || '').trim().slice(0, 300);
+  const resumo = String(p.resumo || '').trim().slice(0, 1500);
+  const memory = await callMemory(ctx);
+
+  await query(
+    `UPDATE voice_agent_calls SET metadata = metadata || $2::jsonb WHERE id = $1`,
+    [ctx.callId, JSON.stringify({
+      current_agent_id: mate.id,
+      handoffs: [...handoffs, { from: ctx.agentId, to: mate.id, at: new Date().toISOString(), resumo }],
+    })],
+  );
+  await note(ctx, `📞 ${ctx.agentName} passou a chamada a ${mate.name}: ${resumo || 'sem resumo'}`, { handoff_to: mate.id });
+
+  return {
+    result: 'Passado.',
+    is_error: false,
+    handoff: {
+      agentId: mate.id,
+      signedUrl,
+      conversationOverride: {
+        agent: {
+          // Sem frase, espera que o cliente fale (a conversa continua natural)
+          first_message: frase,
+          prompt: { prompt: agentPrompt(input?.instructions || mate.instructions || '', input?.tools, input?.team) + seamless },
+        },
+        ...(voiceId ? { tts: { voice_id: voiceId } } : {}),
+      },
+      contextText: `[RESUMO DO COLEGA] ${resumo || 'O cliente estava a falar com um colega.'}\n\n${memory}`.slice(0, 6000),
+    },
+  };
+}
+
+export async function runVoiceTool(callKey: string, tool: string, params: any): Promise<{ result: string; is_error: boolean; handoff?: VoiceHandoff }> {
   const ok = (result: string) => ({ result, is_error: false });
   const fail = (result: string) => ({ result, is_error: true });
   try {
     const ctx = await callContext(callKey);
     if (!ctx) return fail('Não foi possível identificar o cliente desta chamada.');
     const p = parse(params);
+    if (tool === 'passar_colega') return await handoffToColleague(ctx, p);
     // O dono do agente pode ter desligado esta ação (call_config.tools)
     if (!enabledTools(ctx.agentConfig.tools).includes(tool)) return fail('Esta ação não está disponível para este agente.');
     const opts = agendaOptions(ctx.agentConfig.agenda || {}, {}, await userTimezone(ctx.userId));
@@ -418,6 +576,15 @@ export async function runVoiceTool(callKey: string, tool: string, params: any): 
         ).catch(() => {});
         return ok('Mensagem enviada pelo WhatsApp.');
       }
+      case 'agendar_chamada': {
+        if (!ctx.agentId) return fail('Não foi possível agendar.');
+        const r = await requestCallback({
+          userId: ctx.userId, agentId: ctx.agentId, channelId: ctx.channelId, leadId: ctx.leadId,
+          conversationId: ctx.conversationId, phone: ctx.phone, agentConfig: ctx.agentConfig,
+        }, String(p.data_hora || ''), String(p.motivo || ''));
+        if (r.ok) await note(ctx, `📞 ${ctx.agentName} agendou uma chamada: ${r.text.split('. Confirma')[0]}`, { callback: true });
+        return r.ok ? ok(r.text) : fail(r.text);
+      }
       case 'passar_equipa': {
         const why = String(p.motivo || '').trim().slice(0, 500) || 'Pediu para falar com alguém';
         await note(ctx, `📞 ${ctx.agentName} pediu a ajuda da equipa: ${why}`, { handoff: true });
@@ -449,6 +616,7 @@ export async function noteCallInConversation(rowId: string) {
     const head = `📞 Chamada ${row.direction === 'outbound' ? 'feita' : 'recebida'} com ${ctx.agentName} (${dur})`;
     const transcript = String(row.transcript || '').slice(0, 3500);
     await note(ctx, transcript ? `${head}\n\n${transcript}` : head, { voice_call: true });
+    await afterCallMessage(row.id); // mensagem no WhatsApp com o que ficou combinado
   } catch (err: any) {
     console.warn('[VoiceTools] Nota da chamada:', err?.message);
   }

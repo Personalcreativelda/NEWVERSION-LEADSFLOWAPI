@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 import { Button } from '../ui/button';
 import { Switch } from '../ui/switch';
 import { saveFile } from '../../lib/saveFile';
-import { voiceAgentsApi, type VoiceUsage, type WhatsAppCallsState } from '../../services/api/voice-agents';
+import { voiceAgentsApi, type VoiceCallback, type VoiceUsage, type WhatsAppCallsState } from '../../services/api/voice-agents';
 
 const fmtDuration = (s: number | null) => {
   const n = Number(s) || 0;
@@ -193,20 +193,39 @@ function CallRecording({ call }: { call: Call }) {
   );
 }
 
-export function CallHistory({ calls }: { calls: WhatsAppCallsState['calls'] }) {
+const LIVE = ['initiated', 'ringing', 'answered'];
+
+export function CallHistory({ calls, onChanged }: { calls: WhatsAppCallsState['calls']; onChanged?: () => void }) {
   const [open, setOpen] = useState<string | null>(null);
+  const [hanging, setHanging] = useState<string | null>(null);
   if (calls.length === 0) {
     return <p className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">Ainda sem chamadas.</p>;
   }
+
+  // Desligar pelo painel uma chamada em curso (ou a tocar)
+  const hangup = async (id: string) => {
+    setHanging(id);
+    try {
+      await voiceAgentsApi.hangupCall(id);
+      toast.success('Chamada desligada');
+      onChanged?.();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error || 'Não foi possível desligar');
+    } finally {
+      setHanging(null);
+    }
+  };
+
   return (
     <div className="divide-y divide-border rounded-lg border border-border bg-card">
       {calls.map((c) => (
         <div key={c.id} className="p-4">
+          <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={() => setOpen(open === c.id ? null : c.id)}
             aria-expanded={open === c.id}
-            className="flex w-full items-center gap-3 text-left"
+            className="flex min-w-0 flex-1 items-center gap-3 text-left"
           >
             <span
               className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
@@ -225,6 +244,12 @@ export function CallHistory({ calls }: { calls: WhatsAppCallsState['calls'] }) {
               <p className="text-xs text-muted-foreground">{STATUS[c.status] || c.status}</p>
             </div>
           </button>
+          {LIVE.includes(c.status) && (
+            <Button variant="destructive" onClick={() => void hangup(c.id)} disabled={hanging === c.id}>
+              {hanging === c.id ? 'A desligar…' : 'Desligar'}
+            </Button>
+          )}
+          </div>
           {open === c.id && (
             <div className="mt-3 space-y-3 sm:pl-[52px]">
               <p className="text-xs text-muted-foreground">
@@ -240,6 +265,61 @@ export function CallHistory({ calls }: { calls: WhatsAppCallsState['calls'] }) {
               </p>
             </div>
           )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const CALLBACK_STATUS: Record<string, string> = {
+  pending: 'Agendada',
+  waiting_permission: 'À espera de autorização',
+  calling: 'A ligar',
+};
+
+/** Chamadas que os agentes vão fazer: pedidas pelo cliente ou novas tentativas */
+export function ScheduledCalls({ items, onChanged }: { items: VoiceCallback[]; onChanged: () => void }) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const cancel = async (id: string) => {
+    setBusy(id);
+    try {
+      await voiceAgentsApi.cancelCallback(id);
+      toast.success('Chamada cancelada');
+      onChanged();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error || 'Não foi possível cancelar');
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <div className="divide-y divide-border rounded-lg border border-border bg-card">
+      {items.map((c) => (
+        <div key={c.id} className="flex items-center gap-3 p-4">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
+            <PhoneOutgoing className="h-4 w-4" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-medium text-foreground" translate="no">{c.lead_name || fmtPhone(c.phone)}</p>
+            <p className="truncate text-xs text-muted-foreground" translate="no">
+              {fmtWhen(c.scheduled_at)}{c.agent_name ? ` · ${c.agent_name}` : ''}{c.reason ? ` · ${c.reason}` : ''}
+            </p>
+          </div>
+          <div className="shrink-0 text-right">
+            <p className="text-xs text-muted-foreground">
+              {c.source === 'retry' ? `Nova tentativa ${c.attempt}` : CALLBACK_STATUS[c.status] || c.status}
+            </p>
+            {c.status !== 'calling' && (
+              <button
+                type="button"
+                onClick={() => void cancel(c.id)}
+                disabled={busy === c.id}
+                className="h-8 text-xs font-medium text-muted-foreground hover:text-red-600 disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+            )}
+          </div>
         </div>
       ))}
     </div>

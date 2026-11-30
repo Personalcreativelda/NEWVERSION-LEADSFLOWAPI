@@ -275,6 +275,17 @@ export const voiceAgentsApi = {
     return response.data.url;
   },
 
+  /** Desligar uma chamada em curso */
+  async hangupCall(id: string) {
+    const response = await api.post(`/whatsapp-calls/calls/${id}/hangup`);
+    return response.data;
+  },
+
+  async cancelCallback(id: string) {
+    const response = await api.delete(`/whatsapp-calls/callbacks/${id}`);
+    return response.data;
+  },
+
   /** Gravação da chamada (MP3) */
   async getCallRecording(callId: string): Promise<Blob> {
     const response = await api.get(`/whatsapp-calls/calls/${callId}/audio`, { responseType: 'blob', timeout: 90_000 });
@@ -294,6 +305,14 @@ export interface CallAgentInput {
   avatar_url?: string | null;
   /** Agente pronto de origem (o plano mínimo é verificado na API) */
   template_id?: string | null;
+  /** Mensagem no WhatsApp com o combinado, depois da chamada */
+  after_call_message?: boolean;
+  /** Voltar a ligar quando o cliente não atende (até 2 vezes) */
+  retry_no_answer?: boolean;
+  /** Função na equipa (os colegas leem-na para saber quando passar a chamada) */
+  role?: string;
+  /** Colegas a quem este agente pode passar a chamada, sem o cliente notar */
+  team?: string[];
 }
 
 export interface CallAgent extends CallAgentInput {
@@ -327,6 +346,8 @@ export interface WhatsAppCallsState {
     purpose: string | null;
   }[];
   usage: VoiceUsage | null;
+  /** Chamadas agendadas por fazer */
+  callbacks?: VoiceCallback[];
 }
 
 export interface VoiceUsage {
@@ -343,4 +364,17 @@ export interface CallPermission {
   expires_at: string | null;
   can_call: boolean;
   can_request: boolean;
+}
+
+export interface VoiceCallback {
+  id: string;
+  phone: string;
+  scheduled_at: string;
+  reason: string | null;
+  source: 'requested' | 'retry';
+  status: 'pending' | 'waiting_permission' | 'calling';
+  last_error: string | null;
+  attempt: number;
+  agent_name: string | null;
+  lead_name: string | null;
 }

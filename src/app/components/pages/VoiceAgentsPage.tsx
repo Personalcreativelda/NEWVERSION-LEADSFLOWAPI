@@ -17,6 +17,8 @@ import { CallHistory, VoiceUsageCard, WhatsAppNumbers } from '../voice-agents/Wh
 import { CallModal } from '../voice-agents/CallModal';
 import { AGENT_TEMPLATES, ALL_ACTIONS, DEFAULT_AGENDA, hasPlaceholders, type AgentTemplate } from '../voice-agents/agentTemplates';
 import { ActionsField, AgendaFields, AgentAvatar, AvatarPicker, TemplateCard } from '../voice-agents/AgentSettings';
+import { ScheduledCalls } from '../voice-agents/WhatsAppCallsPanel';
+import { CheckList } from '../base/ChoiceList';
 import {
   voiceAgentsApi, type CallAgent, type CallAgentInput, type CallVoice, type WhatsAppCallsState,
 } from '../../services/api/voice-agents';
@@ -52,6 +54,7 @@ function CardGrid({ children }: { children: React.ReactNode }) {
 const EMPTY: CallAgentInput = {
   name: '', instructions: '', greeting: '', voice_id: '', language: 'pt',
   tools: ALL_ACTIONS, agenda: DEFAULT_AGENDA, avatar_url: null, template_id: null,
+  after_call_message: true, retry_no_answer: true, role: '', team: [],
 };
 const PLAN_RANK: Record<string, number> = { free: 0, business: 1, enterprise: 2 };
 const showUpgrade = () => window.dispatchEvent(new CustomEvent('leadflow:show-upgrade'));
@@ -135,6 +138,8 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
       name: agent.name, instructions: agent.instructions, greeting: agent.greeting, voice_id: agent.voice_id,
       language: agent.language || 'pt', tools: agent.tools || ALL_ACTIONS, agenda: agent.agenda || DEFAULT_AGENDA,
       avatar_url: agent.avatar_url || null, template_id: agent.template_id || null,
+      after_call_message: agent.after_call_message !== false, retry_no_answer: agent.retry_no_answer !== false,
+      role: agent.role || '', team: agent.team || [],
     });
     setOpen(true);
     void loadVoices();
@@ -272,8 +277,14 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
               <WhatsAppNumbers state={state} onChanged={() => void load()} />
             </Section>
 
+            {(state.callbacks?.length ?? 0) > 0 && (
+              <Section title="Chamadas agendadas">
+                <ScheduledCalls items={state.callbacks!} onChanged={() => void load()} />
+              </Section>
+            )}
+
             <Section title="Chamadas">
-              <CallHistory calls={state.calls} />
+              <CallHistory calls={state.calls} onChanged={() => void load()} />
             </Section>
             <CallModal open={calling} onOpenChange={setCalling} state={state} onStarted={() => void load()} />
           </>
@@ -370,6 +381,62 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
               </select>
             </div>
           </div>
+
+          {/* Equipa: este agente pode passar a chamada a colegas sem o cliente notar (mesma voz, mesmo contexto) */}
+          <details className="group rounded-lg border border-border">
+            <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between px-3 text-sm font-medium text-foreground">
+              Equipa
+              <span className="text-xs font-normal text-muted-foreground">
+                {(form.team || []).length ? `${(form.team || []).length} colegas` : 'Sozinho'}
+              </span>
+            </summary>
+            <div className="space-y-4 border-t border-border p-3">
+              <div>
+                <Label htmlFor="va-role" className="mb-1.5 block">Função</Label>
+                <Input
+                  id="va-role"
+                  value={form.role || ''}
+                  maxLength={200}
+                  onChange={(e) => setForm({ ...form, role: e.target.value })}
+                  placeholder="Ex.: marca consultas e remarca"
+                />
+              </div>
+              <div>
+                <Label className="mb-1.5 block">Pode passar a chamada a</Label>
+                <CheckList
+                  items={(state?.agents || []).filter((a) => a.id !== editing?.id).map((a) => ({ value: a.id, label: a.name }))}
+                  selected={form.team || []}
+                  onToggle={(id) => {
+                    const team = form.team || [];
+                    setForm({ ...form, team: team.includes(id) ? team.filter((x) => x !== id) : [...team, id] });
+                  }}
+                  empty="Crie outro agente para formar uma equipa."
+                />
+              </div>
+            </div>
+          </details>
+
+          <details className="group rounded-lg border border-border">
+            <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between px-3 text-sm font-medium text-foreground">
+              Depois da chamada
+              <span className="text-xs font-normal text-muted-foreground">
+                {[form.after_call_message !== false, form.retry_no_answer !== false].filter(Boolean).length} de 2
+              </span>
+            </summary>
+            <div className="border-t border-border p-3">
+              <CheckList
+                items={[
+                  { value: 'after_call_message', label: 'Mensagem no WhatsApp com o combinado' },
+                  { value: 'retry_no_answer', label: 'Voltar a ligar se não atender' },
+                ]}
+                selected={[
+                  ...(form.after_call_message !== false ? ['after_call_message'] : []),
+                  ...(form.retry_no_answer !== false ? ['retry_no_answer'] : []),
+                ]}
+                onToggle={(v) => setForm({ ...form, [v]: (form as any)[v] === false })}
+              />
+            </div>
+          </details>
 
           <details className="group rounded-lg border border-border">
             <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between px-3 text-sm font-medium text-foreground">

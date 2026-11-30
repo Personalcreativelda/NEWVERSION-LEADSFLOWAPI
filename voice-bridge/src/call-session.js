@@ -39,6 +39,10 @@ export class CallSession {
     this.disclosure = opts.disclosure || null;
     this.dynamicVariables = opts.dynamicVariables || {};
     this.conversationOverride = opts.conversationOverride || null;
+    /** Contexto enviado ao agente quando fica pronto (memória do cliente; resumo numa passagem) */
+    this.contextText = opts.contextText || '';
+    /** Conversas do ElevenLabs anteriores (uma por agente, com passagens entre colegas) */
+    this.conversationIds = [];
     this.peerConfig = opts.peerConfig || {};
     this.maxSeconds = opts.maxSeconds || 1800;
     this.onEnded = opts.onEnded || (() => {});
@@ -237,12 +241,37 @@ export class CallSession {
         ...(this.conversationOverride ? { conversation_config_override: this.conversationOverride } : {}),
       }));
     });
-    ws.on('message', (data) => this.onAgentMessage(data));
+    // Só conta o agente atual: depois de uma passagem, nada do anterior chega ao cliente
+    ws.on('message', (data) => { if (ws === this.ws) this.onAgentMessage(data); });
     ws.on('error', (err) => this.log('Agente: erro', err?.message));
     ws.on('close', (code, reason) => {
+      if (ws !== this.ws) return; // fechado de propósito numa passagem entre colegas
       this.log('Agente: ligação fechada', code, String(reason || ''));
       this.end('agent_closed');
     });
+  }
+
+  /**
+   * Passagem a um colega a meio da chamada: o áudio do WhatsApp continua, troca só o agente.
+   * O novo agente recebe a mesma voz (override), o resumo e a memória (contextual_update) e o que já
+   * se disse; não se apresenta. Para o cliente é a mesma conversa.
+   */
+  switchAgent(handoff) {
+    if (this.state === 'ended' || !handoff?.signedUrl) return;
+    if (this.conversationId) this.conversationIds.push(this.conversationId);
+    const old = this.ws;
+    this.ws = null;
+    try { old?.close(); } catch { /* já fechado */ }
+    this.queue = []; // o que o anterior ainda tinha por dizer não se diz
+    this.agentReady = false;
+    this.conversationId = null;
+    this.signedUrl = handoff.signedUrl;
+    this.conversationOverride = handoff.conversationOverride || null;
+    const said = this.transcript.slice(-16).map((t) => `${t.role === 'agent' ? 'Tu (antes)' : 'Cliente'}: ${t.message}`).join('\n');
+    this.contextText = [handoff.contextText, said && `[O QUE JÁ SE DISSE NESTA CHAMADA]\n${said}`].filter(Boolean).join('\n\n');
+    this.stats.handoffs = (this.stats.handoffs || 0) + 1;
+    this.log('Passagem para outro agente');
+    this.connectAgent();
   }
 
   onAgentMessage(data) {
@@ -256,6 +285,11 @@ export class CallSession {
         if (m.agent_output_audio_format) this.outputFormat = m.agent_output_audio_format;
         this.agentReady = true;
         this.log('Agente pronto', this.conversationId, this.inputFormat, '→', this.outputFormat);
+        // Memória do cliente (e, numa passagem, o resumo e o que já se disse): contexto sem interromper
+        if (this.contextText) {
+          this.ws?.send(JSON.stringify({ type: 'contextual_update', text: this.contextText }));
+          this.contextText = '';
+        }
         this.flushInput();
         break;
       }
@@ -311,6 +345,11 @@ export class CallSession {
         out = { result: 'Não foi possível concluir agora.', is_error: true };
       }
     }
+    // Passagem a um colega: troca de agente em vez de devolver o resultado ao anterior
+    if (out?.handoff) {
+      this.switchAgent(out.handoff);
+      return;
+    }
     if (expects === false || this.ws?.readyState !== WebSocket.OPEN) return;
     this.ws.send(JSON.stringify({
       type: 'client_tool_result', tool_call_id: id, result: String(out.result ?? ''), is_error: !!out.is_error,
@@ -338,6 +377,7 @@ export class CallSession {
       reason,
       wasLive,
       conversationId: this.conversationId,
+      conversationIds: [...this.conversationIds, this.conversationId].filter(Boolean),
       transcript: this.transcript,
       startedAt: this.startedAt?.toISOString() || null,
       endedAt: endedAt.toISOString(),

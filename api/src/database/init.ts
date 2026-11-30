@@ -634,6 +634,27 @@ const runPendingMigrations = async () => {
             FOREIGN KEY (voice_agent_id) REFERENCES voice_agents(id) ON DELETE SET NULL;
         END LOOP;
       END $$;
+      -- Chamadas agendadas dos agentes de voz (pedidas pelo cliente ou novas tentativas): voice-followup.service
+      CREATE TABLE IF NOT EXISTS voice_callbacks (
+        id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        voice_agent_id  UUID REFERENCES voice_agents(id) ON DELETE SET NULL,
+        channel_id      UUID,
+        lead_id         UUID REFERENCES leads(id) ON DELETE SET NULL,
+        conversation_id UUID,
+        phone           VARCHAR(50) NOT NULL,
+        scheduled_at    TIMESTAMPTZ NOT NULL,
+        reason          TEXT,
+        source          VARCHAR(20) NOT NULL DEFAULT 'requested',
+        status          VARCHAR(30) NOT NULL DEFAULT 'pending',
+        attempt         INTEGER NOT NULL DEFAULT 0,
+        last_error      TEXT,
+        call_row_id     UUID,
+        created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_voice_callbacks_due ON voice_callbacks(scheduled_at) WHERE status = 'pending';
+      CREATE INDEX IF NOT EXISTS idx_voice_callbacks_user ON voice_callbacks(user_id, status);
       CREATE TABLE IF NOT EXISTS voice_tools (
         name        VARCHAR(60) PRIMARY KEY,
         tool_id     VARCHAR(120) NOT NULL,

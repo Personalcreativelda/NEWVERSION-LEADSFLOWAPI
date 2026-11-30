@@ -328,6 +328,23 @@ Há um emulador `Medium_Phone_API_37.0`.
   `template_id`. Agentes prontos com plano mínimo (`TEMPLATE_PLAN` na API + `plan` em `agentTemplates.ts`): todos os planos
   os veem, os de cima com cadeado e upgrade. Fuso horário por conta (`utils/user-timezone.ts`, Definições → Perfil): usado nas
   marcações dos assistentes e dos agentes (`agendaOptions(..., tz)`).
+- Follow-up dos agentes de voz (`services/voice-followup.service.ts`): no fim da chamada (depois da nota com a transcrição)
+  a IA escreve UMA mensagem no WhatsApp com o combinado (só com a janela de 24 h aberta; `[[SEM_MENSAGEM]]` quando não há
+  nada útil; `call_config.after_call_message=false` desliga). Chamadas agendadas em `voice_callbacks`: ferramenta
+  `agendar_chamada` (grupo `chamadas`) e nova tentativa quando uma chamada feita não é atendida (até 2, a cada
+  `VOICE_RETRY_HOURS`=3 h; `retry_no_answer=false` desliga). `voiceCallbackWorker` (1 min) liga dentro da agenda do agente,
+  com minutos e autorização; sem autorização pede-a por mensagem e fica `waiting_permission` até o "sim" do cliente
+  (`releaseWaitingCallbacks`). Nunca a "nao-contactar"/"sem-interesse" nem convertido/perdido. `DISABLE_VOICE_CALLBACKS=true` desliga.
+- Sincronização voz ↔ texto e equipas de agentes (o cliente não nota nada):
+  - Memória: ao atender/ligar, `callMemory` (etapa, etiquetas, notas, marcações, últimas mensagens do WhatsApp e chamadas
+    anteriores) vai em silêncio para o agente (`contextText` → `contextual_update` na ponte). O assistente escrito vê as
+    chamadas: `getConversationHistory` inclui as notas `voice_call` como registo interno.
+  - Equipa (`call_config.team` = ids dos colegas, `call_config.role` = função): o agente recebe a ferramenta `passar_colega`
+    (grupo `colegas`, só com equipa) e a lista de colegas nas instruções. `handoffToColleague` devolve à ponte um `handoff`
+    (sessão do colega, mesma voz de quem atendeu por `tts.voice_id`, instruções "não te apresentes", resumo + memória); a
+    ponte (`switchAgent`) fecha o agente anterior, corta o que ele tinha por dizer e liga o colega na mesma linha. Até 3
+    passagens por chamada; `metadata.current_agent_id` decide as ações/agenda a seguir. Uma conversa do ElevenLabs por agente
+    (`conversation_ids`): transcrição e custos somados, gravação = MP3 juntos por ordem. Mudar nome/função → `refreshTeammates`.
 
 ## Testar sem a conta do utilizador
 

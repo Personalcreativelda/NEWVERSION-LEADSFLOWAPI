@@ -8,6 +8,8 @@
 //   POST   /outbound      o agente liga a um cliente { channel_id, voice_agent_id, to, greeting, purpose? }
 //   GET    /permission    ?channel_id=&to= — o cliente autorizou chamadas?
 //   POST   /permission    { channel_id, to, text? } — pede autorização por mensagem
+//   POST   /calls/:id/hangup desligar uma chamada em curso
+//   DELETE /callbacks/:id cancelar uma chamada agendada
 //   GET    /calls/:id/audio  gravação da chamada (MP3, as duas vozes)
 //   PUT    /:channelId    { enabled, voice_agent_id } — liga/desliga as chamadas no número (Meta) e guarda a escolha
 //
@@ -20,11 +22,12 @@ import { requireAuth } from '../middleware/auth.middleware';
 import { query } from '../database/connection';
 import { getUserProfile } from '../services/users.service';
 import {
-  AGENT_PROMPT_VERSION, LANGUAGES, ManagedAgentInput, WhatsAppCallError, bridgeConfigured, callRecording, callsEnabled, createManagedAgent,
+  AGENT_PROMPT_VERSION, LANGUAGES, ManagedAgentInput, refreshTeammates, WhatsAppCallError, bridgeConfigured, callRecording, callsEnabled, hangupCall, createManagedAgent,
   deleteManagedAgent, listVoices, setNumberCalling, updateManagedAgent,
 } from '../services/whatsapp-calls.service';
 import { whatsappCallsService } from '../services/whatsapp-calls.service';
 import { voiceUsage } from '../services/voice-usage.service';
+import { cancelCallback, listCallbacks } from '../services/voice-followup.service';
 import { TOOL_GROUPS } from '../services/voice-tools.service';
 import { getStorageService } from '../services/storage.service';
 import { publicFileUrl } from '../utils/storage-urls';
@@ -98,7 +101,24 @@ function agentExtras(body: any, input: ManagedAgentInput) {
     ...(input.tools ? { tools: input.tools } : {}),
     avatar_url: avatar && avatar.length < 1000 && /^(https?:\/\/|\/api\/files\/)/.test(avatar) ? avatar : null,
     ...(body?.template_id && TEMPLATE_PLAN[String(body.template_id)] ? { template_id: String(body.template_id) } : {}),
+    // Follow-up: mensagem no WhatsApp depois da chamada e nova tentativa quando não atende (ligados por omissão)
+    after_call_message: body?.after_call_message !== false,
+    retry_no_answer: body?.retry_no_answer !== false,
+    // Equipa: função deste agente (os colegas leem-na) e colegas a quem pode passar a chamada
+    role: String(body?.role || '').trim().slice(0, 200),
+    team: Array.isArray(body?.team) ? [...new Set<string>(body.team.map(String))].slice(0, 10) : [] as string[],
   };
+}
+
+/** Colegas válidos (agentes desta conta, sem o próprio) com nome e função, para as instruções do agente */
+async function resolveTeam(userId: string, ids: string[], selfId?: string) {
+  const clean = ids.filter((id) => /^[0-9a-f-]{36}$/i.test(id) && id !== selfId);
+  if (!clean.length) return { ids: [] as string[], team: [] as { name: string; role: string }[] };
+  const rows = (await query(
+    `SELECT id, name, call_config->>'role' AS role FROM voice_agents WHERE user_id = $1 AND id = ANY($2::uuid[])`,
+    [userId, clean],
+  )).rows;
+  return { ids: rows.map((r: any) => r.id), team: rows.map((r: any) => ({ name: r.name, role: r.role || '' })) };
 }
 
 router.get('/', async (req: any, res) => {
@@ -153,9 +173,14 @@ router.get('/', async (req: any, res) => {
           tools: Array.isArray(call.tools) ? call.tools : Object.keys(TOOL_GROUPS),
           avatar_url: call.avatar_url || null,
           template_id: call.template_id || null,
+          after_call_message: call.after_call_message !== false,
+          retry_no_answer: call.retry_no_answer !== false,
+          role: call.role || '',
+          team: Array.isArray(call.team) ? call.team : [],
         };
       }),
       calls: calls.rows,
+      callbacks: await listCallbacks(userId).catch(() => []),
       usage,
     });
   } catch (err: any) {
@@ -192,6 +217,26 @@ router.post('/permission', async (req: any, res) => {
     res.json(await whatsappCallsService.requestPermission(req.user.id, String(b.channel_id || ''), String(b.to || ''), b.text ? String(b.text) : undefined));
   } catch (err: any) {
     fail(res, err, 'pedir autorização');
+  }
+});
+
+// Cancelar uma chamada agendada
+// Desligar uma chamada em curso (ou a tocar) pelo painel
+router.post('/calls/:id/hangup', async (req: any, res) => {
+  try {
+    await hangupCall(req.user.id, String(req.params.id));
+    res.json({ ok: true });
+  } catch (err: any) {
+    fail(res, err, 'desligar');
+  }
+});
+
+router.delete('/callbacks/:id', async (req: any, res) => {
+  try {
+    await cancelCallback(req.user.id, String(req.params.id));
+    res.json({ ok: true });
+  } catch (err: any) {
+    fail(res, err, 'cancelar chamada agendada');
   }
 });
 
@@ -249,6 +294,9 @@ router.post('/agents', async (req: any, res) => {
     if (needed && !planAllows(profile?.plan, needed)) {
       return res.status(403).json({ error: `Este agente pronto é do plano ${needed === 'enterprise' ? 'Enterprise' : 'Business'}`, code: 'PLAN' });
     }
+    const team = await resolveTeam(userId, extras.team);
+    extras.team = team.ids;
+    input.team = team.team;
 
     const agentId = await createManagedAgent(input);
     try {
@@ -280,6 +328,9 @@ router.put('/agents/:id', async (req: any, res) => {
     const call = parse(agent.call_config);
     if (!input.tools && Array.isArray(call.tools)) input.tools = call.tools; // sem escolha mantém as ações
     const extras = { ...agentExtras(req.body, input), template_id: call.template_id || null };
+    const team = await resolveTeam(userId, extras.team, agent.id);
+    extras.team = team.ids;
+    input.team = team.team;
     let agentId = call.managed ? call.elevenlabs_agent_id : null;
     if (agentId) await updateManagedAgent(agentId, input);
     else agentId = await createManagedAgent(input); // agente antigo (da conta do cliente) passa a ser gerido aqui
@@ -292,6 +343,8 @@ router.put('/agents/:id', async (req: any, res) => {
       [agent.id, userId, input.name, JSON.stringify({ voice_id: input.voice_id }),
         JSON.stringify({ elevenlabs_agent_id: agentId, managed: true, prompt_v: AGENT_PROMPT_VERSION, ...extras }), input.greeting, input.instructions, input.language],
     );
+    // Os colegas que têm este agente na equipa passam a ver o nome e a função novos
+    void refreshTeammates(userId, agent.id);
     res.json({ ok: true });
   } catch (err: any) {
     fail(res, err, 'editar agente');
@@ -322,6 +375,8 @@ router.delete('/agents/:id', async (req: any, res) => {
     await query('DELETE FROM voice_agents WHERE id = $1 AND user_id = $2', [agent.id, userId]);
     const call = parse(agent.call_config);
     if (call.managed && call.elevenlabs_agent_id) await deleteManagedAgent(call.elevenlabs_agent_id);
+    // Os colegas deixam de o ter na equipa
+    void refreshTeammates(req.user.id, String(req.params.id));
     res.json({ ok: true });
   } catch (err: any) {
     fail(res, err, 'apagar agente');

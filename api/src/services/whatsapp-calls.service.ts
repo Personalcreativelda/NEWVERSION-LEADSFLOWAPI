@@ -13,9 +13,10 @@ import { query } from '../database/connection';
 import { callAllowance, callerBlocked, notifyUsageThresholds } from './voice-usage.service';
 import { notificationsService } from './notifications.service';
 import { cloudChannelForNumber } from './channels.service';
+import { releaseWaitingCallbacks, retryIfUnanswered } from './voice-followup.service';
 import { cloudRecipient } from './whatsapp-cloud.service';
 import { SERVICE_WINDOW_MS } from './whatsapp-window.service';
-import { callContext, noteCallInConversation, toolsPrompt, voiceToolIds } from './voice-tools.service';
+import { callContext, callMemory, defaultToolGroups, noteCallInConversation, toolsPrompt, voiceToolIds } from './voice-tools.service';
 
 // A API de chamadas não existe em versões antigas da Graph API
 const GRAPH = 'https://graph.facebook.com/v23.0';
@@ -142,6 +143,8 @@ export interface ManagedAgentInput {
   language: string;
   /** Grupos de ações ligados (voice-tools.service TOOL_GROUPS); sem valor = todos */
   tools?: string[];
+  /** Colegas de equipa (nome + função): o agente pode passar-lhes a chamada sem o cliente notar */
+  team?: { name: string; role: string }[];
 }
 
 export const LANGUAGES = ['pt', 'en', 'es', 'fr'] as const;
@@ -173,9 +176,21 @@ const CALL_STYLE = '\n\nEstás numa chamada de voz pelo WhatsApp: responde em fr
 const SILENCE_END_SECONDS = Number(process.env.VOICE_SILENCE_END_SECONDS) || 20;
 
 /** Instruções completas do agente (as mesmas que ficam no ElevenLabs) */
-function agentPrompt(instructions: string, tools?: unknown) {
-  return `${instructions.trim()}${CALL_STYLE}${toolsPrompt(tools)}`;
+export function agentPrompt(instructions: string, tools?: unknown, team?: { name: string; role: string }[]) {
+  return `${instructions.trim()}${CALL_STYLE}${toolsPrompt(tools)}${teamPrompt(team)}`;
 }
+
+/** Colegas a quem pode passar a chamada (só se houver equipa) */
+function teamPrompt(team?: { name: string; role: string }[]) {
+  if (!team?.length) return '';
+  return '\n\nEquipa: quando o pedido do cliente for da área de um colega, usa passar_colega com o nome dele e um resumo '
+    + 'do que o cliente quer. Não digas ao cliente que vais passar a chamada: para ele, a conversa continua igual. Colegas:\n'
+    + team.map((t) => `- ${t.name}: ${t.role || 'sem função definida'}`).join('\n');
+}
+
+/** Grupos de ações efetivos: os escolhidos + "colegas" quando há equipa */
+const effectiveTools = (input: ManagedAgentInput) =>
+  input.team?.length ? [...(input.tools || defaultToolGroups()), 'colegas'] : input.tools;
 
 /** Corpo do agente no ElevenLabs; toolIds = ferramentas para agir no LeadsFlow (voice-tools.service) */
 function agentBody(input: ManagedAgentInput, toolIds: string[] = []) {
@@ -184,7 +199,7 @@ function agentBody(input: ManagedAgentInput, toolIds: string[] = []) {
     conversation_config: {
       agent: {
         // Sempre tool_ids (mesmo vazio): desligar todas as ações tem de as tirar do agente
-        prompt: { prompt: agentPrompt(input.instructions, input.tools), tool_ids: toolIds },
+        prompt: { prompt: agentPrompt(input.instructions, input.tools, input.team), tool_ids: toolIds },
         first_message: input.greeting.trim(),
         language: input.language,
       },
@@ -199,40 +214,78 @@ function agentBody(input: ManagedAgentInput, toolIds: string[] = []) {
     // frase e as instruções numa chamada feita pela empresa (o agente liga em vez de atender)
     platform_settings: {
       privacy: { record_voice: true },
-      overrides: { conversation_config_override: { agent: { first_message: true, prompt: { prompt: true } } } },
+      // tts.voice_id: na passagem entre colegas a voz fica a do agente que atendeu (o cliente não nota a troca)
+      overrides: { conversation_config_override: { agent: { first_message: true, prompt: { prompt: true } }, tts: { voice_id: true } } },
     },
   };
 }
 
 export async function createManagedAgent(input: ManagedAgentInput): Promise<string> {
-  const data = await eleven('POST', '/convai/agents/create', agentBody(input, await voiceToolIds(input.tools)));
+  const data = await eleven('POST', '/convai/agents/create', agentBody(input, await voiceToolIds(effectiveTools(input))));
   if (!data?.agent_id) throw new WhatsAppCallError('Não foi possível criar o agente de voz', 422);
   return data.agent_id;
 }
 
 export async function updateManagedAgent(agentId: string, input: ManagedAgentInput) {
-  await eleven('PATCH', `/convai/agents/${encodeURIComponent(agentId)}`, agentBody(input, await voiceToolIds(input.tools)));
+  await eleven('PATCH', `/convai/agents/${encodeURIComponent(agentId)}`, agentBody(input, await voiceToolIds(effectiveTools(input))));
+}
+
+/** Monta o agente a partir da linha da base de dados (com os nomes e funções dos colegas) */
+export async function agentInputFromRow(a: any): Promise<ManagedAgentInput | null> {
+  const cfg = parse(a.call_config);
+  const voiceId = parse(a.voice_config).voice_id;
+  if (!voiceId || !a.greeting_message) return null;
+  const teamIds: string[] = Array.isArray(cfg.team) ? cfg.team.filter((x: any) => x && x !== a.id) : [];
+  const team = teamIds.length
+    ? (await query(
+        `SELECT name, call_config->>'role' AS role FROM voice_agents WHERE user_id = $1 AND id = ANY($2::uuid[])`,
+        [a.user_id, teamIds],
+      )).rows.map((t: any) => ({ name: t.name, role: t.role || '' }))
+    : [];
+  return {
+    name: a.name, instructions: a.instructions || '', greeting: a.greeting_message, voice_id: voiceId,
+    language: String(a.language || 'pt').slice(0, 2), tools: cfg.tools, team,
+  };
+}
+
+/** Atualiza no ElevenLabs os agentes que têm este como colega (nome ou função mudaram) */
+export async function refreshTeammates(userId: string, agentId: string): Promise<void> {
+  const rows = (await query(
+    `SELECT * FROM voice_agents WHERE user_id = $1 AND id <> $2 AND call_config->'team' ? $2
+        AND call_config->>'managed' = 'true' AND call_config->>'elevenlabs_agent_id' IS NOT NULL`,
+    [userId, agentId],
+  )).rows;
+  for (const a of rows) {
+    const input = await agentInputFromRow(a);
+    if (input) await updateManagedAgent(parse(a.call_config).elevenlabs_agent_id, input).catch((err) => console.warn('[WhatsAppCalls] Colega:', err?.message));
+  }
+}
+
+/** Sessão do ElevenLabs para um agente (usada na passagem entre colegas a meio da chamada) */
+export async function agentSessionUrl(userId: string, agentRow: any): Promise<string> {
+  const call = parse(agentRow.call_config);
+  if (!call.elevenlabs_agent_id) throw new WhatsAppCallError('O colega ainda não está pronto');
+  const apiKey = await elevenKey(userId, !!call.managed);
+  if (!apiKey) throw new WhatsAppCallError('Agentes de voz indisponíveis de momento', 503);
+  return signedUrl(apiKey, call.elevenlabs_agent_id);
 }
 
 /** Sobe quando CALL_STYLE/agentBody mudam: os agentes com versão anterior são atualizados ao arrancar */
-export const AGENT_PROMPT_VERSION = 5;
+export const AGENT_PROMPT_VERSION = 7;
 
 export async function resyncManagedAgents(): Promise<void> {
   if (!platformKey()) return;
   const rows = (await query(
-    `SELECT id, name, instructions, greeting_message, language, voice_config, call_config FROM voice_agents
+    `SELECT id, user_id, name, instructions, greeting_message, language, voice_config, call_config FROM voice_agents
       WHERE call_config->>'managed' = 'true' AND call_config->>'elevenlabs_agent_id' IS NOT NULL
         AND COALESCE((call_config->>'prompt_v')::int, 1) < $1`,
     [AGENT_PROMPT_VERSION],
   )).rows;
   for (const a of rows) {
     try {
-      const voiceId = parse(a.voice_config).voice_id;
-      if (!voiceId || !a.greeting_message) continue;
-      await updateManagedAgent(parse(a.call_config).elevenlabs_agent_id, {
-        name: a.name, instructions: a.instructions || '', greeting: a.greeting_message,
-        voice_id: voiceId, language: String(a.language || 'pt').slice(0, 2), tools: parse(a.call_config).tools,
-      });
+      const input = await agentInputFromRow(a);
+      if (!input) continue;
+      await updateManagedAgent(parse(a.call_config).elevenlabs_agent_id, input);
       await query(
         `UPDATE voice_agents SET call_config = call_config || $2::jsonb WHERE id = $1`,
         [a.id, JSON.stringify({ prompt_v: AGENT_PROMPT_VERSION })],
@@ -308,6 +361,18 @@ async function fetchConversation(apiKey: string, conversationId: string) {
 // ── Dados ────────────────────────────────────────────────────────────────────
 const parse = (v: any) => (typeof v === 'string' ? (() => { try { return JSON.parse(v); } catch { return {}; } })() : v || {});
 const digits = (s: string) => String(s || '').replace(/\D/g, '');
+
+/** Espera no máximo `ms` (a memória do cliente não pode atrasar o atender) */
+function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([p, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+}
+
+/** Conversas do ElevenLabs de uma chamada (uma por agente, com passagens entre colegas) */
+function conversationIdsOf(result: any): string[] {
+  const list = Array.isArray(result?.conversationIds) ? result.conversationIds : [];
+  const ids = [...list, result?.conversationId].filter((x) => typeof x === 'string' && x);
+  return [...new Set(ids)] as string[];
+}
 
 const channelForNumber = (phoneId: string) => cloudChannelForNumber(phoneId, { activeOnly: true });
 
@@ -471,7 +536,8 @@ export class WhatsAppCallsService {
        VALUES ($1, $2, $3, 'inbound', 'ringing', $4, $5, $6, NOW()) RETURNING id`,
       [agent.id, channel.user_id, from || 'desconhecido', lead?.id || null, call.id, JSON.stringify(baseMeta)],
     )).rows[0];
-    void callContext(call.id).catch(() => {});
+    // Memória do cliente (WhatsApp, funil, notas, marcações): o agente recebe-a em silêncio ao atender
+    const memory = callContext(call.id).then((c) => (c ? callMemory(c) : '')).catch(() => '');
 
     const fail = async (message: string) => {
       await callAction(phoneId, token, call.id, 'reject').catch(() => {});
@@ -497,6 +563,7 @@ export class WhatsAppCallsService {
         signedUrl: url,
         disclosure,
         dynamicVariables: { caller_number: from, caller_name: contact?.profile?.name || '' },
+        contextText: await withTimeout(memory, 2000, ''),
         maxSeconds: allowance.maxSeconds,
       });
       await callAction(phoneId, token, call.id, 'pre_accept', answer.sdp);
@@ -524,6 +591,8 @@ export class WhatsAppCallsService {
         WHERE id = $1`,
       [row.id, status, Number(call.duration) || 0, JSON.stringify({ meta_status: call.status || null })],
     );
+    // Chamada feita que não foi atendida: volta a tentar mais tarde (voice-followup.service)
+    if (status === 'no-answer' && row.direction === 'outbound') void retryIfUnanswered(row.id);
   }
 
   /** Resolve o wa_id e o número empresarial a partir da conversa real, quando ela existe. */
@@ -586,7 +655,11 @@ export class WhatsAppCallsService {
               metadata = metadata || $5::jsonb
         WHERE id = $1`,
       [row.id, result.conversationId || null, lines, Number(result.durationSecs) || 0,
-        JSON.stringify({ bridge_reason: result.reason || null, bridge_stats: result.stats || null })],
+        JSON.stringify({
+          bridge_reason: result.reason || null, bridge_stats: result.stats || null,
+          // Uma conversa do ElevenLabs por agente (passagens entre colegas): gravação e transcrição juntam-nas
+          conversation_ids: conversationIdsOf(result),
+        })],
     );
 
     const meta = parse(row.metadata);
@@ -597,9 +670,10 @@ export class WhatsAppCallsService {
     }
 
     // Transcrição final, duração e custo do ElevenLabs (prontos uns segundos depois)
-    if (result.conversationId) {
+    const convIds = conversationIdsOf(result);
+    if (convIds.length) {
       setTimeout(() => {
-        void this.syncConversation(row.id, row.user_id, result.conversationId, !!meta.managed).then(() => noteCallInConversation(row.id));
+        void this.syncConversation(row.id, row.user_id, convIds, !!meta.managed).then(() => noteCallInConversation(row.id));
       }, 20_000).unref?.();
     } else {
       void noteCallInConversation(row.id);
@@ -613,7 +687,11 @@ export class WhatsAppCallsService {
    * Ordem: oferta SDP da ponte → "connect" na Meta → (o cliente atende) webhook connect com a resposta SDP
    * → ponte liga o agente. A chave da sessão na ponte é a id da linha (a da Meta só chega depois).
    */
-  async startOutbound(userId: string, input: { channel_id: string; voice_agent_id: string; to: string; greeting: string; purpose?: string }) {
+  async startOutbound(userId: string, input: {
+    channel_id: string; voice_agent_id: string; to: string; greeting: string; purpose?: string;
+    /** Dados extra da linha (ex.: chamada agendada que a originou) */
+    extraMeta?: Record<string, unknown>;
+  }) {
     if (!callsEnabled() || !bridgeConfigured()) throw new WhatsAppCallError('Ainda não disponível', 403);
     const greeting = String(input.greeting || '').trim();
     if (!greeting) throw new WhatsAppCallError('Escreva a primeira frase');
@@ -653,11 +731,11 @@ export class WhatsAppCallsService {
         JSON.stringify({
           source: 'whatsapp_call', channel_id: channel.id, phone_number_id: phoneId,
           conversation_id: target.conversation?.id || null, managed: !!call.managed,
-          caller_name: lead?.name || null, purpose: purpose || null,
+          caller_name: lead?.name || null, purpose: purpose || null, ...(input.extraMeta || {}),
         })],
     )).rows[0];
     await query(`UPDATE voice_agent_calls SET metadata = metadata || $2::jsonb WHERE id = $1`, [row.id, JSON.stringify({ bridge_key: row.id })]);
-    void callContext(row.id).catch(() => {});
+    const memory = callContext(row.id).then((c) => (c ? callMemory(c) : '')).catch(() => '');
 
     try {
       const apiKey = await elevenKey(userId, !!call.managed);
@@ -670,7 +748,8 @@ export class WhatsAppCallsService {
         callId: row.id,
         signedUrl: url,
         dynamicVariables: { caller_number: to, caller_name: lead?.name || '' },
-        conversationOverride: { agent: { first_message: greeting.slice(0, 500), prompt: { prompt: agentPrompt(agent.instructions || '', call.tools) + outboundNote } } },
+        conversationOverride: { agent: { first_message: greeting.slice(0, 500), prompt: { prompt: agentPrompt(agent.instructions || '', call.tools, (await agentInputFromRow(agent))?.team) + outboundNote } } },
+        contextText: await withTimeout(memory, 2000, ''),
         maxSeconds: allowance.maxSeconds,
       });
       const res = await graph(`/${encodeURIComponent(phoneId)}/calls`, token, {
@@ -730,6 +809,7 @@ export class WhatsAppCallsService {
         `UPDATE voice_agent_calls SET status = 'no-answer', ended_at = COALESCE(ended_at, NOW()) WHERE id = $1 AND status IN ('initiated', 'ringing')`,
         [row.id],
       );
+      void retryIfUnanswered(row.id);
     }
   }
 
@@ -804,6 +884,8 @@ export class WhatsAppCallsService {
       const channel = await channelForNumber(phoneId);
       if (!channel) return;
       const accepted = reply?.response === 'accept';
+      // Chamadas agendadas que esperavam por esta autorização ficam para já
+      if (accepted) await releaseWaitingCallbacks(channel.user_id, digits(from)).catch(() => {});
       const who = (await findLeadByPhone(channel.user_id, digits(from)))?.name || `+${digits(from)}`;
       await notificationsService.createNotification(
         channel.user_id, 'call_permission',
@@ -820,11 +902,22 @@ export class WhatsAppCallsService {
     }
   }
 
-  private async syncConversation(rowId: string, userId: string, conversationId: string, managed = false) {
+  private async syncConversation(rowId: string, userId: string, conversationIds: string[], managed = false) {
     try {
       const apiKey = await elevenKey(userId, managed);
-      const conv: any = apiKey ? await fetchConversation(apiKey, conversationId) : null;
-      if (!conv) return;
+      if (!apiKey) return;
+      // Várias conversas (passagens entre colegas): transcrições por ordem, custos somados
+      const convs: any[] = (await Promise.all(conversationIds.map((id) => fetchConversation(apiKey, id).catch(() => null)))).filter(Boolean);
+      if (!convs.length) return;
+      const conv: any = {
+        transcript: convs.flatMap((c) => c.transcript || []),
+        has_audio: convs.some((c) => c.has_audio),
+        metadata: {
+          call_duration_secs: convs.reduce((s, c) => s + (Number(c.metadata?.call_duration_secs) || 0), 0),
+          cost: convs.some((c) => c.metadata?.cost != null) ? convs.reduce((s, c) => s + (Number(c.metadata?.cost) || 0), 0) : null,
+          cost_fiat: convs.find((c) => c.metadata?.cost_fiat != null)?.metadata?.cost_fiat ?? null,
+        },
+      };
       const lines = (conv.transcript || [])
         .filter((t: any) => t?.message)
         .map((t: any) => `${t.role === 'agent' ? 'Agente' : 'Cliente'}: ${t.message}`)
@@ -851,6 +944,36 @@ export class WhatsAppCallsService {
 export const whatsappCallsService = new WhatsAppCallsService();
 
 /** Gravação da chamada (MP3, as duas vozes) guardada pelo ElevenLabs. null = sem gravação. */
+/**
+ * Desligar pelo painel uma chamada em curso (ou a tocar): termina na Meta e fecha o agente na ponte.
+ * A ponte avisa o fim como sempre (transcrição, duração, nota na conversa e follow-up).
+ */
+export async function hangupCall(userId: string, callId: string): Promise<void> {
+  const row = (await query(
+    `SELECT * FROM voice_agent_calls WHERE id = $1 AND user_id = $2 AND metadata->>'source' = 'whatsapp_call'`,
+    [callId, userId],
+  )).rows[0];
+  if (!row) throw new WhatsAppCallError('Chamada não encontrada', 404);
+  if (!['initiated', 'ringing', 'answered'].includes(row.status)) throw new WhatsAppCallError('Esta chamada já terminou', 409);
+  const meta = parse(row.metadata);
+  const ch = meta.channel_id ? (await query('SELECT credentials FROM channels WHERE id = $1', [meta.channel_id])).rows[0] : null;
+  const token = ch?.credentials?.access_token;
+  if (token && meta.phone_number_id && row.call_provider_id) {
+    await callAction(meta.phone_number_id, token, row.call_provider_id, 'terminate').catch((err) =>
+      console.warn('[WhatsAppCalls] Desligar na Meta:', err?.message));
+  }
+  await bridge('DELETE', `/calls/${encodeURIComponent(bridgeKey(row, row.call_provider_id || row.id))}?reason=hangup_panel`).catch(() => {});
+  // Ainda a tocar: não chegou a ser atendida; atendida: fica concluída (a ponte completa os dados)
+  await query(
+    `UPDATE voice_agent_calls
+        SET status = CASE WHEN status = 'answered' THEN 'completed' ELSE 'no-answer' END,
+            ended_at = COALESCE(ended_at, NOW()),
+            metadata = metadata || '{"hangup_by": "panel", "retry_scheduled": true}'::jsonb
+      WHERE id = $1 AND status IN ('initiated', 'ringing', 'answered')`,
+    [row.id],
+  );
+}
+
 export async function callRecording(userId: string, callId: string): Promise<Response | null> {
   const row = (await query(
     `SELECT voice_provider_id, metadata FROM voice_agent_calls
@@ -862,9 +985,22 @@ export async function callRecording(userId: string, callId: string): Promise<Res
   if (meta.has_audio === false) return null;
   const apiKey = await elevenKey(userId, !!meta.managed);
   if (!apiKey) return null;
-  const res = await fetch(`${ELEVEN}/convai/conversations/${encodeURIComponent(row.voice_provider_id)}/audio`, {
+  const audioOf = (id: string) => fetch(`${ELEVEN}/convai/conversations/${encodeURIComponent(id)}/audio`, {
     headers: { 'xi-api-key': apiKey },
     signal: AbortSignal.timeout(60_000),
   });
-  return res.ok && res.body ? res : null;
+  const ids: string[] = Array.isArray(meta.conversation_ids) && meta.conversation_ids.length > 1 ? meta.conversation_ids : [];
+  if (!ids.length) {
+    const res = await audioOf(row.voice_provider_id);
+    return res.ok && res.body ? res : null;
+  }
+  // Chamada com passagens entre colegas: uma gravação por agente, juntas por ordem (MP3 junta-se tal e qual)
+  const parts: Buffer[] = [];
+  for (const id of ids) {
+    const r = await audioOf(id).catch(() => null);
+    if (r?.ok) parts.push(Buffer.from(await r.arrayBuffer()));
+  }
+  if (!parts.length) return null;
+  const all = Buffer.concat(parts);
+  return new Response(all, { status: 200, headers: { 'content-type': 'audio/mpeg', 'content-length': String(all.length) } });
 }

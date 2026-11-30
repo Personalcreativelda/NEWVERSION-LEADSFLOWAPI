@@ -380,8 +380,9 @@ export class AIService {
                AND TRIM(content) NOT IN ('[Mídia]', '[image]', '[audio]', '[video]', '[document]', '[sticker]')
                AND content NOT LIKE '[O usuário enviou%'
                AND content NOT LIKE '[The user sent%'
-               -- Notas internas (funil, marcações, passagens na equipa) não são conversa
-               AND COALESCE(metadata->>'is_system', 'false') <> 'true'
+               -- Notas internas (funil, marcações, passagens na equipa) não são conversa,
+               -- exceto as chamadas dos agentes de voz: o assistente escrito tem de saber o que se combinou ao telefone
+               AND (COALESCE(metadata->>'is_system', 'false') <> 'true' OR metadata->>'voice_call' = 'true')
              ORDER BY created_at DESC LIMIT $2`,
             [conversationId, limit]
         );
@@ -397,6 +398,14 @@ export class AIService {
             //   direction='out' e source='ai_assistant' → resposta da IA → role='assistant'
             //   direction='out' e source='phone' (echo do device) → veio do contato no device → role='user'
             //   direction='out' e source='user' (enviado pela dashboard) → role='assistant'
+            // Chamada de voz (nota com a transcrição): registo interno, nunca uma mensagem enviada
+            if (meta.voice_call === true || meta.voice_call === 'true') {
+                return {
+                    role: 'assistant' as const,
+                    content: `(Registo interno, não foi enviado ao cliente — a equipa falou com o cliente por chamada de voz)\n${row.content}`,
+                };
+            }
+
             let role: 'user' | 'assistant';
             if (row.direction === 'in') {
                 role = 'user';

@@ -1,7 +1,7 @@
 // Ponte de voz da LeadsFlow: atende chamadas do WhatsApp Business com agentes ElevenLabs.
 // Só a API da LeadsFlow fala com este serviço (token partilhado); os clientes não o veem.
 //
-//   POST   /calls             { callId, sdp, signedUrl, disclosure?, dynamicVariables?, maxSeconds? } → { sdp }
+//   POST   /calls             { callId, sdp, signedUrl, disclosure?, dynamicVariables?, contextText?, maxSeconds? } → { sdp }
 //   POST   /calls/:id/start   depois de o accept da Meta responder 200
 //   POST   /calls/outbound    { callId, signedUrl, dynamicVariables?, conversationOverride?, maxSeconds? } → { sdp } (oferta)
 //   POST   /calls/:id/answer  { sdp } resposta do WhatsApp (o cliente atendeu) → liga o agente
@@ -103,6 +103,7 @@ const server = http.createServer(async (req, res) => {
       disclosure: body.disclosure || null,
       dynamicVariables: body.dynamicVariables || {},
       conversationOverride: body.conversationOverride || null,
+      contextText: body.contextText || '',
       maxSeconds: Number(body.maxSeconds) || undefined,
       peerConfig,
       onToolCall: (tool, parameters) => runTool(callId, tool, parameters),

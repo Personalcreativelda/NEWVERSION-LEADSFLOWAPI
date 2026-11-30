@@ -17,6 +17,7 @@ import { channelHealthService } from './services/channel-health.service';
 import { cloudStatusWorker } from './services/cloud-status.service';
 import { resyncManagedAgents } from './services/whatsapp-calls.service';
 import { backupScheduler } from './services/backup.service';
+import { voiceCallbackWorker } from './services/voice-followup.service';
 import { commentAutomationService } from './services/comment-automation.service';
 import { metaConversionsWorker } from './services/meta-conversions.service';
 // INBOX: Importar WebSocket service e Email Polling
@@ -609,6 +610,8 @@ initDatabase().then(() => {
   metaConversionsWorker.start();
   // Cópia de segurança diária da base de dados (DISABLE_AUTO_BACKUP=true desliga)
   backupScheduler.start();
+  // Chamadas agendadas dos agentes de voz (pedidas pelo cliente e novas tentativas)
+  voiceCallbackWorker.start();
   // Páginas do Facebook já ligadas passam a receber também os comentários (uma vez por página)
   // Agentes de voz criados com instruções antigas (ex.: cumprimentavam outra vez depois da primeira frase)
   setTimeout(() => {
