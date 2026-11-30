@@ -286,6 +286,16 @@ export const voiceAgentsApi = {
     return response.data;
   },
 
+  /** Som de fundo para ouvir antes de guardar (WAV, ~8 s) */
+  async getAmbiencePreview(a: AgentAmbience): Promise<Blob> {
+    const response = await api.get('/whatsapp-calls/ambience/preview', {
+      params: { type: a.type, volume: a.volume, typing: a.typing ? '1' : '0' },
+      responseType: 'blob',
+      timeout: 30_000,
+    });
+    return response.data;
+  },
+
   /** Gravação da chamada (MP3) */
   async getCallRecording(callId: string): Promise<Blob> {
     const response = await api.get(`/whatsapp-calls/calls/${callId}/audio`, { responseType: 'blob', timeout: 90_000 });
@@ -313,7 +323,17 @@ export interface CallAgentInput {
   role?: string;
   /** Colegas a quem este agente pode passar a chamada, sem o cliente notar */
   team?: string[];
+  /** Som de fundo da chamada e teclado enquanto o agente usa as ações */
+  ambience?: AgentAmbience;
 }
+
+export interface AgentAmbience {
+  type: 'none' | 'sala' | 'escritorio' | 'atendimento' | 'cafe';
+  volume: 'baixo' | 'medio' | 'alto';
+  typing: boolean;
+}
+
+export const DEFAULT_AMBIENCE: AgentAmbience = { type: 'none', volume: 'medio', typing: false };
 
 export interface CallAgent extends CallAgentInput {
   id: string;

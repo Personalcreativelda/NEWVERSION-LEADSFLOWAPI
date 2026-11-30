@@ -5236,5 +5236,19 @@
  "A desligar…": "Hanging up…",
  "Chamada desligada": "Call ended",
  "Não foi possível desligar": "Could not hang up",
- "Esta chamada já terminou": "This call has already ended"
+ "Esta chamada já terminou": "This call has already ended",
+ "Som de fundo": "Background sound",
+ "Sem som de fundo": "No background sound",
+ "Sala silenciosa": "Quiet room",
+ "Escritório": "Office",
+ "Centro de atendimento": "Call centre",
+ "Café": "Café",
+ "Ambiente": "Ambience",
+ "Volume": "Volume",
+ "Baixo": "Low",
+ "Alto": "High",
+ "Teclado": "Keyboard",
+ "Som de teclado enquanto usa as ações": "Keyboard sound while using actions",
+ "A preparar…": "Preparing…",
+ "Não foi possível ouvir o som de fundo": "Could not play the background sound"
 }

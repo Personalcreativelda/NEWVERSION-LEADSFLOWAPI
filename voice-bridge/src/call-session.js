@@ -9,6 +9,7 @@
 // cliente atende; depois start(). end() fecha tudo uma vez.
 import { MediaStreamTrack, RTCPeerConnection, RtpHeader, RtpPacket, useOPUS } from 'werift';
 import WebSocket from 'ws';
+import { Ambience } from './ambience.js';
 import {
   FRAME_MS, FRAME_SAMPLES, OpusCodec, agentAudioToWebrtc, webrtcToAgentAudio,
 } from './audio.js';
@@ -47,6 +48,11 @@ export class CallSession {
     this.maxSeconds = opts.maxSeconds || 1800;
     this.onEnded = opts.onEnded || (() => {});
     this.onToolCall = opts.onToolCall || null;
+    /** Som de fundo do agente ({ type, volume, typing }); fica o mesmo nas passagens entre colegas */
+    const amb = opts.ambience ? new Ambience(opts.ambience) : null;
+    this.ambience = amb?.active ? amb : null;
+    /** Ações a correr agora (ouve-se teclado enquanto > 0) */
+    this.toolsRunning = 0;
     this.log = opts.log || ((...a) => console.log(`[call ${this.callId}]`, ...a));
 
     this.codec = new OpusCodec();
@@ -197,6 +203,15 @@ export class CallSession {
       chunk.offset += take;
       if (chunk.offset >= chunk.samples.length) this.queue.shift();
     }
+    // Som de fundo (escritório, teclado ao usar ações…) por baixo da voz; baixa quando o agente fala
+    if (this.ambience) {
+      const bg = this.ambience.frame(FRAME_SAMPLES, { typingNow: this.toolsRunning > 0, speaking: filled > 0 });
+      for (let i = 0; i < FRAME_SAMPLES; i++) {
+        const v = frame[i] + bg[i] * 32767;
+        frame[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+      }
+      return frame;
+    }
     return filled ? frame : SILENCE;
   }
 
@@ -339,7 +354,16 @@ export class CallSession {
     let out = { result: 'Ferramenta indisponível.', is_error: true };
     if (this.onToolCall) {
       try {
-        out = await this.onToolCall(tool, parameters || {});
+        // Teclado durante a ação (pelo menos 1,2 s, para soar a alguém a escrever)
+        this.toolsRunning += 1;
+        const started = Date.now();
+        try {
+          out = await this.onToolCall(tool, parameters || {});
+        } finally {
+          const rest = 1200 - (Date.now() - started);
+          if (rest > 0 && tool !== 'passar_colega') await new Promise((r) => setTimeout(r, rest));
+          this.toolsRunning = Math.max(0, this.toolsRunning - 1);
+        }
       } catch (err) {
         this.log('Ferramenta falhou:', tool, err?.message);
         out = { result: 'Não foi possível concluir agora.', is_error: true };

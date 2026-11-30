@@ -5236,5 +5236,19 @@
  "A desligar…": "Colgando…",
  "Chamada desligada": "Llamada finalizada",
  "Não foi possível desligar": "No se pudo colgar",
- "Esta chamada já terminou": "Esta llamada ya terminó"
+ "Esta chamada já terminou": "Esta llamada ya terminó",
+ "Som de fundo": "Sonido de fondo",
+ "Sem som de fundo": "Sin sonido de fondo",
+ "Sala silenciosa": "Sala silenciosa",
+ "Escritório": "Oficina",
+ "Centro de atendimento": "Centro de atención",
+ "Café": "Cafetería",
+ "Ambiente": "Ambiente",
+ "Volume": "Volumen",
+ "Baixo": "Bajo",
+ "Alto": "Alto",
+ "Teclado": "Teclado",
+ "Som de teclado enquanto usa as ações": "Sonido de teclado mientras usa las acciones",
+ "A preparar…": "Preparando…",
+ "Não foi possível ouvir o som de fundo": "No se pudo reproducir el sonido de fondo"
 }

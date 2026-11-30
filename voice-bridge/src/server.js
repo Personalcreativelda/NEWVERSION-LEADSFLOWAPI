@@ -7,11 +7,13 @@
 //   POST   /calls/:id/answer  { sdp } resposta do WhatsApp (o cliente atendeu) → liga o agente
 //   DELETE /calls/:id         a chamada terminou (ou a API quer desligar)
 //   GET    /calls/:id         estado e estatísticas
+//   GET    /ambience/preview?type=&volume=&typing=1   som de fundo (WAV) para ouvir no painel
 //   GET    /health
 //
 // No fim de cada chamada avisa a API (API_CALLBACK_URL) com a transcrição e a duração.
 import http from 'node:http';
 import { CallSession } from './call-session.js';
+import { AMBIENCE_TYPES, preview as previewAmbience } from './ambience.js';
 
 const PORT = Number(process.env.PORT || 8090);
 const TOKEN = process.env.BRIDGE_TOKEN || '';
@@ -96,6 +98,17 @@ const server = http.createServer(async (req, res) => {
   }
   if (!TOKEN || req.headers.authorization !== `Bearer ${TOKEN}`) return send(res, 401, { error: 'unauthorized' });
 
+  // Pré-visualização do som de fundo (o painel ouve o mesmo que o cliente vai ouvir)
+  if (req.method === 'GET' && url.pathname === '/ambience/preview') {
+    const type = url.searchParams.get('type') || 'escritorio';
+    if (!AMBIENCE_TYPES.includes(type)) return send(res, 400, { error: 'tipo inválido' });
+    const wav = previewAmbience({
+      type, volume: url.searchParams.get('volume') || 'medio', typing: url.searchParams.get('typing') === '1', seconds: 8,
+    });
+    res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': wav.length });
+    return res.end(wav);
+  }
+
   const newSession = (callId, body) => {
     const session = new CallSession({
       callId,
@@ -104,6 +117,7 @@ const server = http.createServer(async (req, res) => {
       dynamicVariables: body.dynamicVariables || {},
       conversationOverride: body.conversationOverride || null,
       contextText: body.contextText || '',
+      ambience: body.ambience || null,
       maxSeconds: Number(body.maxSeconds) || undefined,
       peerConfig,
       onToolCall: (tool, parameters) => runTool(callId, tool, parameters),

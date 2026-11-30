@@ -5236,5 +5236,19 @@
  "A desligar…": "Raccrochage…",
  "Chamada desligada": "Appel terminé",
  "Não foi possível desligar": "Impossible de raccrocher",
- "Esta chamada já terminou": "Cet appel est déjà terminé"
+ "Esta chamada já terminou": "Cet appel est déjà terminé",
+ "Som de fundo": "Son d’ambiance",
+ "Sem som de fundo": "Sans son d’ambiance",
+ "Sala silenciosa": "Pièce calme",
+ "Escritório": "Bureau",
+ "Centro de atendimento": "Centre d’appels",
+ "Café": "Café",
+ "Ambiente": "Ambiance",
+ "Volume": "Volume",
+ "Baixo": "Faible",
+ "Alto": "Fort",
+ "Teclado": "Clavier",
+ "Som de teclado enquanto usa as ações": "Bruit de clavier pendant les actions",
+ "A preparar…": "Préparation…",
+ "Não foi possível ouvir o som de fundo": "Impossible d’écouter le son d’ambiance"
 }

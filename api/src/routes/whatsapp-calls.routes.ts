@@ -22,7 +22,7 @@ import { requireAuth } from '../middleware/auth.middleware';
 import { query } from '../database/connection';
 import { getUserProfile } from '../services/users.service';
 import {
-  AGENT_PROMPT_VERSION, LANGUAGES, ManagedAgentInput, refreshTeammates, WhatsAppCallError, bridgeConfigured, callRecording, callsEnabled, hangupCall, createManagedAgent,
+  AGENT_PROMPT_VERSION, LANGUAGES, ManagedAgentInput, refreshTeammates, WhatsAppCallError, bridgeConfigured, callRecording, callsEnabled, hangupCall, readAmbience, ambiencePreview, createManagedAgent,
   deleteManagedAgent, listVoices, setNumberCalling, updateManagedAgent,
 } from '../services/whatsapp-calls.service';
 import { whatsappCallsService } from '../services/whatsapp-calls.service';
@@ -107,6 +107,8 @@ function agentExtras(body: any, input: ManagedAgentInput) {
     // Equipa: função deste agente (os colegas leem-na) e colegas a quem pode passar a chamada
     role: String(body?.role || '').trim().slice(0, 200),
     team: Array.isArray(body?.team) ? [...new Set<string>(body.team.map(String))].slice(0, 10) : [] as string[],
+    // Som de fundo da chamada (sala, escritório…) e teclado enquanto usa as ações
+    ambience: readAmbience(body?.ambience),
   };
 }
 
@@ -177,6 +179,7 @@ router.get('/', async (req: any, res) => {
           retry_no_answer: call.retry_no_answer !== false,
           role: call.role || '',
           team: Array.isArray(call.team) ? call.team : [],
+          ambience: readAmbience(call.ambience),
         };
       }),
       calls: calls.rows,
@@ -220,7 +223,17 @@ router.post('/permission', async (req: any, res) => {
   }
 });
 
-// Cancelar uma chamada agendada
+// Ouvir o som de fundo antes de guardar (?type=&volume=&typing=1)
+router.get('/ambience/preview', async (req: any, res) => {
+  try {
+    const wav = await ambiencePreview(req.query || {});
+    res.set({ 'Content-Type': 'audio/wav', 'Content-Length': String(wav.length), 'Cache-Control': 'private, max-age=3600' });
+    res.end(wav);
+  } catch (err: any) {
+    fail(res, err, 'som de fundo');
+  }
+});
+
 // Desligar uma chamada em curso (ou a tocar) pelo painel
 router.post('/calls/:id/hangup', async (req: any, res) => {
   try {
@@ -231,6 +244,7 @@ router.post('/calls/:id/hangup', async (req: any, res) => {
   }
 });
 
+// Cancelar uma chamada agendada
 router.delete('/callbacks/:id', async (req: any, res) => {
   try {
     await cancelCallback(req.user.id, String(req.params.id));

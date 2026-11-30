@@ -335,6 +335,7 @@ Há um emulador `Medium_Phone_API_37.0`.
   `VOICE_RETRY_HOURS`=3 h; `retry_no_answer=false` desliga). `voiceCallbackWorker` (1 min) liga dentro da agenda do agente,
   com minutos e autorização; sem autorização pede-a por mensagem e fica `waiting_permission` até o "sim" do cliente
   (`releaseWaitingCallbacks`). Nunca a "nao-contactar"/"sem-interesse" nem convertido/perdido. `DISABLE_VOICE_CALLBACKS=true` desliga.
+- Som de fundo (`voice-bridge/src/ambience.js`, gerado na ponte, sem ficheiros): `call_config.ambience = { type: none|sala|escritorio|atendimento|cafe, volume: baixo|medio|alto, typing }` (`readAmbience`), enviado em `POST /calls` e `/calls/outbound`. Misturado no `nextFrame` por baixo da voz (baixa quando o agente fala); `typing` = teclado só enquanto uma ação corre (mínimo 1,2 s). Ouvir no painel: `GET /api/whatsapp-calls/ambience/preview` → ponte `/ambience/preview` (WAV). Agentes prontos começam com escritório baixo + teclado.
 - Sincronização voz ↔ texto e equipas de agentes (o cliente não nota nada):
   - Memória: ao atender/ligar, `callMemory` (etapa, etiquetas, notas, marcações, últimas mensagens do WhatsApp e chamadas
     anteriores) vai em silêncio para o agente (`contextText` → `contextual_update` na ponte). O assistente escrito vê as

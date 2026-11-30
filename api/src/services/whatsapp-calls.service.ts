@@ -124,6 +124,29 @@ async function bridge(method: string, path: string, body?: unknown) {
   return data;
 }
 
+/** Som de fundo de um agente (call_config.ambience): tipo, volume e teclado durante as ações */
+export const AMBIENCE_TYPES = ['none', 'sala', 'escritorio', 'atendimento', 'cafe'] as const;
+export const AMBIENCE_VOLUMES = ['baixo', 'medio', 'alto'] as const;
+export type AgentAmbience = { type: string; volume: string; typing: boolean };
+export function readAmbience(v: any): AgentAmbience {
+  const type = AMBIENCE_TYPES.includes(v?.type) ? String(v.type) : 'none';
+  const volume = AMBIENCE_VOLUMES.includes(v?.volume) ? String(v.volume) : 'medio';
+  return { type, volume, typing: !!v?.typing };
+}
+
+/** Pré-visualização do som de fundo (WAV da ponte) */
+export async function ambiencePreview(input: any): Promise<Buffer> {
+  if (!bridgeConfigured()) throw new WhatsAppCallError('Som de fundo indisponível de momento', 503);
+  const a = readAmbience({ ...input, typing: input?.typing === true || input?.typing === '1' || input?.typing === 'true' });
+  const qs = new URLSearchParams({ type: a.type, volume: a.volume, typing: a.typing ? '1' : '0' });
+  const res = await fetch(`${bridgeUrl()}/ambience/preview?${qs}`, {
+    headers: { Authorization: `Bearer ${bridgeToken()}` },
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (!res.ok) throw new WhatsAppCallError('Não foi possível gerar o som de fundo', 502);
+  return Buffer.from(await res.arrayBuffer());
+}
+
 // ── ElevenLabs ───────────────────────────────────────────────────────────────
 const platformKey = () => process.env.ELEVENLABS_API_KEY || '';
 
@@ -564,6 +587,7 @@ export class WhatsAppCallsService {
         disclosure,
         dynamicVariables: { caller_number: from, caller_name: contact?.profile?.name || '' },
         contextText: await withTimeout(memory, 2000, ''),
+        ambience: readAmbience(parse(agent.call_config).ambience),
         maxSeconds: allowance.maxSeconds,
       });
       await callAction(phoneId, token, call.id, 'pre_accept', answer.sdp);
@@ -750,6 +774,7 @@ export class WhatsAppCallsService {
         dynamicVariables: { caller_number: to, caller_name: lead?.name || '' },
         conversationOverride: { agent: { first_message: greeting.slice(0, 500), prompt: { prompt: agentPrompt(agent.instructions || '', call.tools, (await agentInputFromRow(agent))?.team) + outboundNote } } },
         contextText: await withTimeout(memory, 2000, ''),
+        ambience: readAmbience(call.ambience),
         maxSeconds: allowance.maxSeconds,
       });
       const res = await graph(`/${encodeURIComponent(phoneId)}/calls`, token, {

@@ -20,7 +20,7 @@ import { ActionsField, AgendaFields, AgentAvatar, AvatarPicker, TemplateCard } f
 import { ScheduledCalls } from '../voice-agents/WhatsAppCallsPanel';
 import { CheckList } from '../base/ChoiceList';
 import {
-  voiceAgentsApi, type CallAgent, type CallAgentInput, type CallVoice, type WhatsAppCallsState,
+  voiceAgentsApi, DEFAULT_AMBIENCE, type AgentAmbience, type CallAgent, type CallAgentInput, type CallVoice, type WhatsAppCallsState,
 } from '../../services/api/voice-agents';
 
 interface VoiceAgentsPageProps {
@@ -54,8 +54,20 @@ function CardGrid({ children }: { children: React.ReactNode }) {
 const EMPTY: CallAgentInput = {
   name: '', instructions: '', greeting: '', voice_id: '', language: 'pt',
   tools: ALL_ACTIONS, agenda: DEFAULT_AGENDA, avatar_url: null, template_id: null,
-  after_call_message: true, retry_no_answer: true, role: '', team: [],
+  after_call_message: true, retry_no_answer: true, role: '', team: [], ambience: DEFAULT_AMBIENCE,
 };
+const AMBIENCES: { value: AgentAmbience['type']; label: string }[] = [
+  { value: 'none', label: 'Sem som de fundo' },
+  { value: 'sala', label: 'Sala silenciosa' },
+  { value: 'escritorio', label: 'Escritório' },
+  { value: 'atendimento', label: 'Centro de atendimento' },
+  { value: 'cafe', label: 'Café' },
+];
+const VOLUMES: { value: AgentAmbience['volume']; label: string }[] = [
+  { value: 'baixo', label: 'Baixo' },
+  { value: 'medio', label: 'Médio' },
+  { value: 'alto', label: 'Alto' },
+];
 const PLAN_RANK: Record<string, number> = { free: 0, business: 1, enterprise: 2 };
 const showUpgrade = () => window.dispatchEvent(new CustomEvent('leadflow:show-upgrade'));
 
@@ -126,6 +138,8 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
       ? {
         ...EMPTY, name: template.name, greeting: template.greeting, instructions: template.instructions,
         tools: template.tools, agenda: template.agenda, template_id: template.id,
+        // Agentes prontos soam como uma pessoa num escritório: fundo baixo e teclado ao usar as ações
+        ambience: { type: 'escritorio', volume: 'baixo', typing: true },
       }
       : EMPTY);
     setOpen(true);
@@ -139,7 +153,7 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
       language: agent.language || 'pt', tools: agent.tools || ALL_ACTIONS, agenda: agent.agenda || DEFAULT_AGENDA,
       avatar_url: agent.avatar_url || null, template_id: agent.template_id || null,
       after_call_message: agent.after_call_message !== false, retry_no_answer: agent.retry_no_answer !== false,
-      role: agent.role || '', team: agent.team || [],
+      role: agent.role || '', team: agent.team || [], ambience: agent.ambience || DEFAULT_AMBIENCE,
     });
     setOpen(true);
     void loadVoices();
@@ -159,6 +173,31 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
     audioRef.current = audio;
     setPlaying(voice.voice_id);
     audio.play().catch(() => setPlaying(null));
+  };
+
+  // Ouvir o som de fundo escolhido (o mesmo que o cliente vai ouvir, com teclado a meio se ligado)
+  const [loadingAmbience, setLoadingAmbience] = useState(false);
+  const previewAmbience = async () => {
+    if (playing === 'ambience') return stopPreview();
+    audioRef.current?.pause();
+    setLoadingAmbience(true);
+    try {
+      const blob = await voiceAgentsApi.getAmbiencePreview(form.ambience || DEFAULT_AMBIENCE);
+      const src = URL.createObjectURL(blob);
+      const audio = new Audio(src);
+      audio.onended = () => { setPlaying(null); URL.revokeObjectURL(src); };
+      audioRef.current = audio;
+      setPlaying('ambience');
+      await audio.play().catch(() => setPlaying(null));
+    } catch {
+      toast.error('Não foi possível ouvir o som de fundo');
+    } finally {
+      setLoadingAmbience(false);
+    }
+  };
+  const setAmbience = (patch: Partial<AgentAmbience>) => {
+    if (playing === 'ambience') stopPreview();
+    setForm({ ...form, ambience: { ...(form.ambience || DEFAULT_AMBIENCE), ...patch } });
   };
 
   const save = async () => {
@@ -435,6 +474,55 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
                 ]}
                 onToggle={(v) => setForm({ ...form, [v]: (form as any)[v] === false })}
               />
+            </div>
+          </details>
+
+          {/* Som de fundo: gerado na ponte por baixo da voz (baixa quando o agente fala) */}
+          <details className="group rounded-lg border border-border">
+            <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between px-3 text-sm font-medium text-foreground">
+              Som de fundo
+              <span className="text-xs font-normal text-muted-foreground">
+                {(form.ambience?.type || 'none') === 'none'
+                  ? (form.ambience?.typing ? 'Teclado' : 'Desligado')
+                  : AMBIENCES.find((a) => a.value === form.ambience?.type)?.label}
+              </span>
+            </summary>
+            <div className="space-y-4 border-t border-border p-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <Label htmlFor="va-ambience" className="mb-1.5 block">Ambiente</Label>
+                  <select
+                    id="va-ambience"
+                    value={form.ambience?.type || 'none'}
+                    onChange={(e) => setAmbience({ type: e.target.value as AgentAmbience['type'] })}
+                    className="w-full"
+                  >
+                    {AMBIENCES.map((a) => <option key={a.value} value={a.value}>{a.label}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <Label htmlFor="va-ambience-volume" className="mb-1.5 block">Volume</Label>
+                  <select
+                    id="va-ambience-volume"
+                    value={form.ambience?.volume || 'medio'}
+                    onChange={(e) => setAmbience({ volume: e.target.value as AgentAmbience['volume'] })}
+                    disabled={(form.ambience?.type || 'none') === 'none' && !form.ambience?.typing}
+                    className="w-full"
+                  >
+                    {VOLUMES.map((v) => <option key={v.value} value={v.value}>{v.label}</option>)}
+                  </select>
+                </div>
+              </div>
+              <CheckList
+                items={[{ value: 'typing', label: 'Som de teclado enquanto usa as ações' }]}
+                selected={form.ambience?.typing ? ['typing'] : []}
+                onToggle={() => setAmbience({ typing: !form.ambience?.typing })}
+              />
+              {((form.ambience?.type || 'none') !== 'none' || form.ambience?.typing) && (
+                <Button type="button" variant="outline" onClick={() => void previewAmbience()} disabled={loadingAmbience}>
+                  {playing === 'ambience' ? 'Parar' : loadingAmbience ? 'A preparar…' : 'Ouvir'}
+                </Button>
+              )}
             </div>
           </details>
 
