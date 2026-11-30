@@ -17,7 +17,9 @@ import { CallHistory, VoiceUsageCard, WhatsAppNumbers } from '../voice-agents/Wh
 import { CallModal } from '../voice-agents/CallModal';
 import { AGENT_TEMPLATES, ALL_ACTIONS, DEFAULT_AGENDA, hasPlaceholders, type AgentTemplate } from '../voice-agents/agentTemplates';
 import { ActionsField, AgendaFields, AgentAvatar, AvatarPicker, TemplateCard } from '../voice-agents/AgentSettings';
-import { ScheduledCalls } from '../voice-agents/WhatsAppCallsPanel';
+import { CallLists, ScheduledCalls, fmtPhone } from '../voice-agents/WhatsAppCallsPanel';
+import { JoinCallModal } from '../voice-agents/JoinCallModal';
+import { CallListModal } from '../voice-agents/CallListModal';
 import { CheckList } from '../base/ChoiceList';
 import {
   voiceAgentsApi, DEFAULT_AMBIENCE, type AgentAmbience, type CallAgent, type CallAgentInput, type CallVoice, type WhatsAppCallsState,
@@ -54,7 +56,7 @@ function CardGrid({ children }: { children: React.ReactNode }) {
 const EMPTY: CallAgentInput = {
   name: '', instructions: '', greeting: '', voice_id: '', language: 'pt',
   tools: ALL_ACTIONS, agenda: DEFAULT_AGENDA, avatar_url: null, template_id: null,
-  after_call_message: true, retry_no_answer: true, role: '', team: [], ambience: DEFAULT_AMBIENCE,
+  after_call_message: true, retry_no_answer: true, role: '', team: [], ambience: DEFAULT_AMBIENCE, human_transfer: true,
 };
 const AMBIENCES: { value: AgentAmbience['type']; label: string }[] = [
   { value: 'none', label: 'Sem som de fundo' },
@@ -104,6 +106,11 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
   }, [live, load]);
 
   const [calling, setCalling] = useState(false);
+  const [listOpen, setListOpen] = useState(false);
+  // Pessoa da equipa a atender uma chamada em curso
+  const [joining, setJoining] = useState<WhatsAppCallsState['calls'][number] | null>(null);
+  // Clientes à espera de uma pessoa (o agente pediu e ainda ninguém entrou)
+  const waitingHuman = (state?.calls || []).filter((c) => c.status === 'answered' && c.human_requested_at && !c.human_joined_at);
   const canCall = !!state?.channels.some((c) => c.enabled && c.voice_agent_id);
   useEffect(() => () => { audioRef.current?.pause(); }, []);
 
@@ -154,6 +161,7 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
       avatar_url: agent.avatar_url || null, template_id: agent.template_id || null,
       after_call_message: agent.after_call_message !== false, retry_no_answer: agent.retry_no_answer !== false,
       role: agent.role || '', team: agent.team || [], ambience: agent.ambience || DEFAULT_AMBIENCE,
+      human_transfer: agent.human_transfer !== false,
     });
     setOpen(true);
     void loadVoices();
@@ -257,6 +265,22 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
           <EmptyState icon={PhoneCall} title="Disponível em breve" description="Os agentes de voz ainda não estão ativos." />
         ) : (
           <>
+            {/* Cliente em linha à espera de uma pessoa: atender aqui (o agente sai quando o áudio liga) */}
+            {waitingHuman.map((c) => (
+              <div key={c.id} className="flex items-center gap-3 rounded-lg border border-foreground/25 bg-card p-4">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                  <PhoneCall className="h-4 w-4" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium text-foreground">
+                    <span translate="no">{c.caller_name || fmtPhone(c.phone_number)}</span> quer falar com alguém
+                  </p>
+                  {c.human_reason && <p className="truncate text-xs text-muted-foreground" translate="no">{c.human_reason}</p>}
+                </div>
+                <Button onClick={() => setJoining(c)}>Atender</Button>
+              </div>
+            ))}
+
             {state.usage && limit !== 0 && <VoiceUsageCard usage={state.usage} />}
 
             <Section title="Agentes">
@@ -316,6 +340,12 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
               <WhatsAppNumbers state={state} onChanged={() => void load()} />
             </Section>
 
+            {(state.lists?.length ?? 0) > 0 && (
+              <Section title="Listas de chamadas">
+                <CallLists lists={state.lists!} onChanged={() => void load()} />
+              </Section>
+            )}
+
             {(state.callbacks?.length ?? 0) > 0 && (
               <Section title="Chamadas agendadas">
                 <ScheduledCalls items={state.callbacks!} onChanged={() => void load()} />
@@ -323,9 +353,15 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
             )}
 
             <Section title="Chamadas">
-              <CallHistory calls={state.calls} onChanged={() => void load()} />
+              <CallHistory calls={state.calls} onChanged={() => void load()} onJoin={setJoining} />
             </Section>
-            <CallModal open={calling} onOpenChange={setCalling} state={state} onStarted={() => void load()} />
+            <CallModal open={calling} onOpenChange={setCalling} state={state} onStarted={() => void load()} onList={() => setListOpen(true)} />
+            <CallListModal open={listOpen} onOpenChange={setListOpen} state={state} onCreated={() => void load()} />
+            <JoinCallModal
+              call={joining}
+              onClose={() => setJoining(null)}
+              onEnded={() => { setJoining(null); void load(); }}
+            />
           </>
         )}
       </div>
@@ -452,6 +488,12 @@ export default function VoiceAgentsPage(_props: VoiceAgentsPageProps) {
                   empty="Crie outro agente para formar uma equipa."
                 />
               </div>
+              {/* Pessoa da equipa: atende no LeadsFlow, na mesma chamada e no mesmo número */}
+              <CheckList
+                items={[{ value: 'human_transfer', label: 'Passar a uma pessoa da equipa quando o cliente pedir' }]}
+                selected={form.human_transfer !== false ? ['human_transfer'] : []}
+                onToggle={() => setForm({ ...form, human_transfer: form.human_transfer === false })}
+              />
             </div>
           </details>
 

@@ -281,6 +281,23 @@ export const voiceAgentsApi = {
     return response.data;
   },
 
+  /** Entrar numa chamada em curso (pessoa da equipa): oferta WebRTC → resposta da ponte */
+  async joinCall(id: string, sdp: string): Promise<{ sdp: string }> {
+    const response = await api.post(`/whatsapp-calls/calls/${id}/join`, { sdp }, { timeout: 30_000 });
+    return response.data;
+  },
+
+  /** Lista de números para o agente ligar */
+  async createCallList(input: CallListInput): Promise<{ list_id: string; added: number; skipped: number; invalid: number }> {
+    const response = await api.post('/whatsapp-calls/lists', input, { timeout: 60_000 });
+    return response.data;
+  },
+
+  async cancelCallList(id: string): Promise<{ cancelled: number }> {
+    const response = await api.delete(`/whatsapp-calls/lists/${id}`);
+    return response.data;
+  },
+
   async cancelCallback(id: string) {
     const response = await api.delete(`/whatsapp-calls/callbacks/${id}`);
     return response.data;
@@ -325,6 +342,35 @@ export interface CallAgentInput {
   team?: string[];
   /** Som de fundo da chamada e teclado enquanto o agente usa as ações */
   ambience?: AgentAmbience;
+  /** Passar a chamada a uma pessoa da equipa, que atende no LeadsFlow (ligado por omissão) */
+  human_transfer?: boolean;
+}
+
+export interface CallListInput {
+  channel_id: string;
+  voice_agent_id: string;
+  name?: string;
+  numbers?: string[];
+  tags?: string[];
+  statuses?: string[];
+  purpose: string;
+  greeting?: string;
+  permission_text?: string;
+  permission_template?: { name: string; language: string; params: string[] } | null;
+  start_at?: string;
+}
+
+export interface CallList {
+  id: string;
+  name: string | null;
+  purpose: string | null;
+  agent_name: string | null;
+  created_at: string;
+  total: number;
+  pending: number;
+  waiting: number;
+  done: number;
+  failed: number;
 }
 
 export interface AgentAmbience {
@@ -364,10 +410,16 @@ export interface WhatsAppCallsState {
     direction: 'inbound' | 'outbound';
     reject_reason: string | null;
     purpose: string | null;
+    /** O agente pediu uma pessoa (e se já alguém entrou) */
+    human_requested_at: string | null;
+    human_reason: string | null;
+    human_joined_at: string | null;
   }[];
   usage: VoiceUsage | null;
   /** Chamadas agendadas por fazer */
   callbacks?: VoiceCallback[];
+  /** Listas de chamadas (progresso) */
+  lists?: CallList[];
 }
 
 export interface VoiceUsage {
@@ -391,7 +443,7 @@ export interface VoiceCallback {
   phone: string;
   scheduled_at: string;
   reason: string | null;
-  source: 'requested' | 'retry';
+  source: 'requested' | 'retry' | 'list';
   status: 'pending' | 'waiting_permission' | 'calling';
   last_error: string | null;
   attempt: number;

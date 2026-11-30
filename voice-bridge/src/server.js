@@ -5,6 +5,7 @@
 //   POST   /calls/:id/start   depois de o accept da Meta responder 200
 //   POST   /calls/outbound    { callId, signedUrl, dynamicVariables?, conversationOverride?, maxSeconds? } → { sdp } (oferta)
 //   POST   /calls/:id/answer  { sdp } resposta do WhatsApp (o cliente atendeu) → liga o agente
+//   POST   /calls/:id/human   { sdp } pessoa da equipa entra (oferta WebRTC do LeadsFlow) → { sdp }
 //   DELETE /calls/:id         a chamada terminou (ou a API quer desligar)
 //   GET    /calls/:id         estado e estatísticas
 //   GET    /ambience/preview?type=&volume=&typing=1   som de fundo (WAV) para ouvir no painel
@@ -165,7 +166,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    const m = /^\/calls\/([^/]+)(\/start|\/answer)?$/.exec(url.pathname);
+    const m = /^\/calls\/([^/]+)(\/start|\/answer|\/human)?$/.exec(url.pathname);
     if (m) {
       const session = calls.get(decodeURIComponent(m[1]));
       if (!session) return send(res, 404, { error: 'Chamada não encontrada' });
@@ -185,12 +186,21 @@ const server = http.createServer(async (req, res) => {
         void session.start().catch((err) => { console.warn('[bridge] start:', err?.message); session.end('start_failed'); });
         return send(res, 200, { ok: true });
       }
+      if (req.method === 'POST' && m[2] === '/human') {
+        const { sdp } = await readJson(req);
+        if (!sdp) return send(res, 400, { error: 'sdp é obrigatório' });
+        try {
+          return send(res, 200, { sdp: await session.attachHuman(sdp) });
+        } catch (err) {
+          return send(res, 409, { error: err?.message || 'Não foi possível entrar na chamada' });
+        }
+      }
       if (req.method === 'DELETE' && !m[2]) {
         session.end(url.searchParams.get('reason') || 'terminated');
         return send(res, 200, { ok: true });
       }
       if (req.method === 'GET' && !m[2]) {
-        return send(res, 200, { state: session.state, conversationId: session.conversationId, stats: session.stats });
+        return send(res, 200, { state: session.state, conversationId: session.conversationId, human: session.humanActive, stats: session.stats });
       }
     }
     return send(res, 404, { error: 'not found' });

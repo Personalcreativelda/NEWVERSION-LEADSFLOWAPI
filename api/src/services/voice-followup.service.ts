@@ -18,6 +18,7 @@ import { userTimezone } from '../utils/user-timezone';
 import { localMinutes, localToUtc, formatLocal } from '../utils/timezone';
 // Referência circular (whatsapp-calls também importa este ficheiro): só usado dentro das funções
 import { whatsappCallsService } from './whatsapp-calls.service';
+import { fillName } from './voice-call-lists.service';
 
 const ai = new AIService();
 const SKIP = '[[SEM_MENSAGEM]]';
@@ -103,7 +104,7 @@ export interface CallbackInput {
   phone: string;
   at: Date;
   reason: string;
-  source: 'requested' | 'retry';
+  source: 'requested' | 'retry' | 'list';
   attempt?: number;
 }
 
@@ -199,7 +200,9 @@ export async function releaseWaitingCallbacks(userId: string, phone: string) {
 /** Primeira frase de uma chamada agendada (a IA escreve; sem IA, uma frase simples) */
 async function callbackGreeting(agent: any, leadName: string | null, reason: string, source: string): Promise<string> {
   const first = String(leadName || '').split(/\s+/)[0];
-  const fallback = `Olá${first && !/^\+?\d/.test(first) ? ` ${first}` : ''}, ${source === 'retry' ? 'tentei ligar-lhe há pouco' : 'estou a ligar como combinámos'}. Tem um minuto?`;
+  const fallback = source === 'list'
+    ? `Olá${first && !/^\+?\d/.test(first) ? ` ${first}` : ''}, sou assistente virtual e estou a ligar porque nos deu autorização. Tem um minuto?`
+    : `Olá${first && !/^\+?\d/.test(first) ? ` ${first}` : ''}, ${source === 'retry' ? 'tentei ligar-lhe há pouco' : 'estou a ligar como combinámos'}. Tem um minuto?`;
   try {
     const providers = getAvailableProviders();
     if (!providers.length) return fallback;
@@ -208,7 +211,7 @@ async function callbackGreeting(agent: any, leadName: string | null, reason: str
       content: `${String(agent.instructions || '').slice(0, 3000)}
 
 ---
-Vais ligar a um cliente${first ? ` (${first})` : ''}. Motivo: ${reason}. ${source === 'retry' ? 'Já tentaste ligar e ele não atendeu.' : 'Foi o cliente que pediu esta chamada.'}
+Vais ligar a um cliente${first ? ` (${first})` : ''}. Motivo: ${reason}. ${source === 'retry' ? 'Já tentaste ligar e ele não atendeu.' : source === 'list' ? 'É o primeiro contacto por chamada; o cliente autorizou chamadas desta empresa.' : 'Foi o cliente que pediu esta chamada.'}
 Escreve só a PRIMEIRA FRASE da chamada (até 25 palavras): cumprimenta, diz quem és (assistente virtual) e porque ligas.
 No idioma das instruções, sem aspas.`,
     }], providers);
@@ -225,15 +228,29 @@ export async function runDueCallbacks(): Promise<void> {
   if (running) return;
   running = true;
   try {
+    // Pedido de autorização sem resposta (a Meta deixa-o expirar ao fim de 7 dias)
+    await query(
+      `UPDATE voice_callbacks SET status = 'failed', last_error = 'o cliente não respondeu ao pedido de autorização', updated_at = NOW()
+        WHERE status = 'waiting_permission' AND updated_at < NOW() - INTERVAL '7 days'`,
+    );
+    // Listas: uma chamada de cada vez por conta (as outras esperam a vez, sem bloquear as restantes)
     const due = (await query(
       `SELECT cb.*, a.name AS agent_name, a.instructions, a.call_config, l.name AS lead_name
          FROM voice_callbacks cb
          LEFT JOIN voice_agents a ON a.id = cb.voice_agent_id
          LEFT JOIN leads l ON l.id = cb.lead_id
         WHERE cb.status = 'pending' AND cb.scheduled_at <= NOW()
+          AND NOT (cb.source = 'list' AND EXISTS (
+            SELECT 1 FROM voice_agent_calls c
+             WHERE c.user_id = cb.user_id AND c.status IN ('initiated', 'ringing', 'answered')
+               AND c.metadata ? 'list_id' AND c.created_at > NOW() - INTERVAL '45 minutes'))
         ORDER BY cb.scheduled_at LIMIT 10`,
     )).rows;
+    const listCalling = new Set<string>();
     for (const cb of due) {
+      const meta = parse(cb.metadata);
+      const isList = cb.source === 'list';
+      if (isList && listCalling.has(cb.user_id)) continue;
       const done = (status: string, error?: string, extra: Record<string, unknown> = {}) => query(
         `UPDATE voice_callbacks SET status = $2, last_error = $3, updated_at = NOW(), call_row_id = COALESCE($4, call_row_id) WHERE id = $1`,
         [cb.id, status, error || null, (extra.call_row_id as string) || null],
@@ -251,22 +268,35 @@ export async function runDueCallbacks(): Promise<void> {
           continue;
         }
         await query(`UPDATE voice_callbacks SET status = 'calling', updated_at = NOW() WHERE id = $1`, [cb.id]);
-        const greeting = await callbackGreeting(cb, cb.lead_name, cb.reason, cb.source);
+        const greeting = isList && meta.greeting
+          ? fillName(meta.greeting, cb.lead_name)
+          : await callbackGreeting(cb, cb.lead_name, cb.reason, cb.source);
         const out = await whatsappCallsService.startOutbound(cb.user_id, {
           channel_id: cb.channel_id, voice_agent_id: cb.voice_agent_id, to: cb.phone, greeting, purpose: cb.reason,
-          extraMeta: { callback_id: cb.id, callback_attempt: cb.attempt },
+          extraMeta: { callback_id: cb.id, callback_attempt: cb.attempt, ...(isList ? { list_id: meta.list_id } : {}) },
         });
+        if (isList) listCalling.add(cb.user_id);
         await done('done', undefined, { call_row_id: out.id });
       } catch (err: any) {
         const code = err?.code;
         if (code === 'NEEDS_PERMISSION') {
-          // Pede autorização por mensagem (só com a janela aberta) e espera pela resposta do cliente
+          // Pede autorização (mensagem com a janela aberta; modelo aprovado fora dela) e espera pela resposta
           let asked = false;
+          let why = 'o cliente não autorizou chamadas';
           if (err.can_request) {
-            asked = await whatsappCallsService.requestPermission(cb.user_id, cb.channel_id, cb.phone,
-              'Podemos ligar-lhe pelo WhatsApp como combinámos?').then(() => true).catch(() => false);
+            const text = isList
+              ? fillName(meta.permission_text || 'Olá {nome}! Podemos ligar-lhe pelo WhatsApp?', cb.lead_name)
+              : 'Podemos ligar-lhe pelo WhatsApp como combinámos?';
+            const tpl = isList && meta.permission_template
+              ? { ...meta.permission_template, params: (meta.permission_template.params || []).map((p: string) => fillName(p, cb.lead_name)) }
+              : null;
+            asked = await whatsappCallsService.requestPermission(cb.user_id, cb.channel_id, cb.phone, text, tpl)
+              .then(() => true)
+              .catch((e: any) => { why = String(e?.message || why).slice(0, 300); return false; });
+          } else {
+            why = 'o cliente recusou ou já se pediu autorização esta semana';
           }
-          await done(asked ? 'waiting_permission' : 'failed', asked ? 'à espera da autorização do cliente' : 'o cliente não autorizou chamadas');
+          await done(asked ? 'waiting_permission' : 'failed', asked ? 'à espera da autorização do cliente' : why);
         } else if (code === 'NO_MINUTES' || code === 'PLAN') {
           await done('failed', err.message);
         } else if ((Number(cb.attempt) || 0) < 3) {
@@ -304,7 +334,7 @@ export async function listCallbacks(userId: string) {
        FROM voice_callbacks cb
        LEFT JOIN voice_agents a ON a.id = cb.voice_agent_id
        LEFT JOIN leads l ON l.id = cb.lead_id
-      WHERE cb.user_id = $1 AND cb.status IN ('pending', 'waiting_permission', 'calling')
+      WHERE cb.user_id = $1 AND cb.status IN ('pending', 'waiting_permission', 'calling') AND cb.source <> 'list'
       ORDER BY cb.scheduled_at LIMIT 30`,
     [userId],
   )).rows;

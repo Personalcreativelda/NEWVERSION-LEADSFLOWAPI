@@ -22,12 +22,13 @@ import { requireAuth } from '../middleware/auth.middleware';
 import { query } from '../database/connection';
 import { getUserProfile } from '../services/users.service';
 import {
-  AGENT_PROMPT_VERSION, LANGUAGES, ManagedAgentInput, refreshTeammates, WhatsAppCallError, bridgeConfigured, callRecording, callsEnabled, hangupCall, readAmbience, ambiencePreview, createManagedAgent,
+  AGENT_PROMPT_VERSION, LANGUAGES, ManagedAgentInput, refreshTeammates, WhatsAppCallError, bridgeConfigured, callRecording, callsEnabled, hangupCall, joinCall, readAmbience, ambiencePreview, createManagedAgent,
   deleteManagedAgent, listVoices, setNumberCalling, updateManagedAgent,
 } from '../services/whatsapp-calls.service';
 import { whatsappCallsService } from '../services/whatsapp-calls.service';
 import { voiceUsage } from '../services/voice-usage.service';
 import { cancelCallback, listCallbacks } from '../services/voice-followup.service';
+import { cancelCallList, createCallList, listCallLists } from '../services/voice-call-lists.service';
 import { TOOL_GROUPS } from '../services/voice-tools.service';
 import { getStorageService } from '../services/storage.service';
 import { publicFileUrl } from '../utils/storage-urls';
@@ -107,6 +108,8 @@ function agentExtras(body: any, input: ManagedAgentInput) {
     // Equipa: função deste agente (os colegas leem-na) e colegas a quem pode passar a chamada
     role: String(body?.role || '').trim().slice(0, 200),
     team: Array.isArray(body?.team) ? [...new Set<string>(body.team.map(String))].slice(0, 10) : [] as string[],
+    // Passar a chamada a uma pessoa da equipa (atende no LeadsFlow); ligado por omissão
+    human_transfer: body?.human_transfer !== false,
     // Som de fundo da chamada (sala, escritório…) e teclado enquanto usa as ações
     ambience: readAmbience(body?.ambience),
   };
@@ -141,6 +144,8 @@ router.get('/', async (req: any, res) => {
         `SELECT c.id, c.phone_number, c.status, c.duration_seconds, c.transcript, c.started_at, c.ended_at,
                 c.metadata->>'caller_name' AS caller_name, c.lead_id, a.name AS agent_name, c.direction,
                 c.metadata->>'reject_reason' AS reject_reason, c.metadata->>'purpose' AS purpose,
+                c.metadata->>'human_requested_at' AS human_requested_at, c.metadata->>'human_reason' AS human_reason,
+                c.metadata->>'human_joined_at' AS human_joined_at,
                 (c.voice_provider_id IS NOT NULL AND COALESCE(c.metadata->>'has_audio', 'true') <> 'false') AS has_audio
            FROM voice_agent_calls c LEFT JOIN voice_agents a ON a.id = c.voice_agent_id
           WHERE c.user_id = $1 AND c.metadata->>'source' = 'whatsapp_call'
@@ -180,10 +185,12 @@ router.get('/', async (req: any, res) => {
           role: call.role || '',
           team: Array.isArray(call.team) ? call.team : [],
           ambience: readAmbience(call.ambience),
+          human_transfer: call.human_transfer !== false,
         };
       }),
       calls: calls.rows,
       callbacks: await listCallbacks(userId).catch(() => []),
+      lists: await listCallLists(userId).catch(() => []),
       usage,
     });
   } catch (err: any) {
@@ -231,6 +238,32 @@ router.get('/ambience/preview', async (req: any, res) => {
     res.end(wav);
   } catch (err: any) {
     fail(res, err, 'som de fundo');
+  }
+});
+
+// Lista de números para o agente ligar (colados/CSV ou leads por etiqueta/etapa)
+router.post('/lists', async (req: any, res) => {
+  try {
+    res.status(201).json(await createCallList(req.user.id, req.body || {}));
+  } catch (err: any) {
+    fail(res, err, 'lista de chamadas');
+  }
+});
+
+router.delete('/lists/:id', async (req: any, res) => {
+  try {
+    res.json(await cancelCallList(req.user.id, String(req.params.id)));
+  } catch (err: any) {
+    fail(res, err, 'cancelar lista');
+  }
+});
+
+// Entrar numa chamada em curso (pessoa da equipa, WebRTC) { sdp } → { sdp }
+router.post('/calls/:id/join', async (req: any, res) => {
+  try {
+    res.json(await joinCall(req.user.id, String(req.params.id), String(req.body?.sdp || '')));
+  } catch (err: any) {
+    fail(res, err, 'entrar na chamada');
   }
 });
 

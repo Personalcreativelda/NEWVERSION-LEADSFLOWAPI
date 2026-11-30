@@ -16,11 +16,13 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   state: WhatsAppCallsState;
   onStarted: () => void;
+  /** Abrir "Ligar a uma lista" */
+  onList?: () => void;
 }
 
 const DEFAULT_PERMISSION_TEXT = 'Podemos ligar-lhe pelo WhatsApp?';
 
-export function CallModal({ open, onOpenChange, state, onStarted }: Props) {
+export function CallModal({ open, onOpenChange, state, onStarted, onList }: Props) {
   const numbers = state.channels.filter((c) => c.enabled && c.voice_agent_id);
   const agents = state.agents.filter((a) => a.ready);
   const [channelId, setChannelId] = useState('');
@@ -155,7 +157,14 @@ export function CallModal({ open, onOpenChange, state, onStarted }: Props) {
       ) : (
         <div className="space-y-4">
           <div>
-            <Label htmlFor="call-to" className="mb-1.5 block">Número do cliente</Label>
+            <div className="mb-1.5 flex items-baseline justify-between">
+              <Label htmlFor="call-to">Número do cliente</Label>
+              {onList && (
+                <button type="button" onClick={() => { onOpenChange(false); onList(); }} className="text-sm font-medium text-primary">
+                  Ligar a uma lista
+                </button>
+              )}
+            </div>
             <Input id="call-to" inputMode="tel" value={to} onChange={(e) => setTo(e.target.value)} placeholder="258 84 123 4567" />
           </div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 import { Button } from '../ui/button';
 import { Switch } from '../ui/switch';
 import { saveFile } from '../../lib/saveFile';
-import { voiceAgentsApi, type VoiceCallback, type VoiceUsage, type WhatsAppCallsState } from '../../services/api/voice-agents';
+import { voiceAgentsApi, type CallList, type VoiceCallback, type VoiceUsage, type WhatsAppCallsState } from '../../services/api/voice-agents';
 
 const fmtDuration = (s: number | null) => {
   const n = Number(s) || 0;
@@ -195,7 +195,10 @@ function CallRecording({ call }: { call: Call }) {
 
 const LIVE = ['initiated', 'ringing', 'answered'];
 
-export function CallHistory({ calls, onChanged }: { calls: WhatsAppCallsState['calls']; onChanged?: () => void }) {
+
+export function CallHistory({ calls, onChanged, onJoin }: {
+  calls: WhatsAppCallsState['calls']; onChanged?: () => void; onJoin?: (call: Call) => void;
+}) {
   const [open, setOpen] = useState<string | null>(null);
   const [hanging, setHanging] = useState<string | null>(null);
   if (calls.length === 0) {
@@ -245,15 +248,22 @@ export function CallHistory({ calls, onChanged }: { calls: WhatsAppCallsState['c
             </div>
           </button>
           {LIVE.includes(c.status) && (
-            <Button variant="destructive" onClick={() => void hangup(c.id)} disabled={hanging === c.id}>
-              {hanging === c.id ? 'A desligar…' : 'Desligar'}
-            </Button>
+            <div className="flex shrink-0 gap-2">
+              {/* Atender: a pessoa da equipa entra na chamada (o agente sai) */}
+              {c.status === 'answered' && !c.human_joined_at && onJoin && (
+                <Button onClick={() => onJoin(c)}>Atender</Button>
+              )}
+              <Button variant="destructive" onClick={() => void hangup(c.id)} disabled={hanging === c.id}>
+                {hanging === c.id ? 'A desligar…' : 'Desligar'}
+              </Button>
+            </div>
           )}
           </div>
           {open === c.id && (
             <div className="mt-3 space-y-3 sm:pl-[52px]">
               <p className="text-xs text-muted-foreground">
                 {c.direction === 'outbound' ? 'Feita' : 'Recebida'}{c.agent_name ? ` · ${c.agent_name}` : ''}
+                {c.human_joined_at ? ' · Atendida pela equipa' : ''}
               </p>
               {c.status === 'rejected' && c.reject_reason && REJECT_REASON[c.reject_reason] && (
                 <p className="text-sm text-foreground">{REJECT_REASON[c.reject_reason]}</p>
@@ -322,6 +332,59 @@ export function ScheduledCalls({ items, onChanged }: { items: VoiceCallback[]; o
           </div>
         </div>
       ))}
+    </div>
+  );
+}
+
+/** Listas de chamadas: progresso e cancelar o que falta */
+export function CallLists({ lists, onChanged }: { lists: CallList[]; onChanged: () => void }) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const cancel = async (id: string) => {
+    setBusy(id);
+    try {
+      const r = await voiceAgentsApi.cancelCallList(id);
+      toast.success(r.cancelled ? `${r.cancelled} chamadas canceladas` : 'Nada por cancelar');
+      onChanged();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error || 'Não foi possível cancelar');
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <div className="divide-y divide-border rounded-lg border border-border bg-card">
+      {lists.map((l) => {
+        const open = l.pending + l.waiting;
+        const pct = l.total ? Math.round(((l.done + l.failed) / l.total) * 100) : 0;
+        return (
+          <div key={l.id} className="space-y-2 p-4">
+            <div className="flex items-start gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium text-foreground" translate="no">{l.name || l.purpose || 'Lista'}</p>
+                <p className="truncate text-xs text-muted-foreground" translate="no">
+                  {fmtWhen(l.created_at)}{l.agent_name ? ` · ${l.agent_name}` : ''} · {l.total} números
+                </p>
+              </div>
+              {open > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void cancel(l.id)}
+                  disabled={busy === l.id}
+                  className="h-8 shrink-0 text-xs font-medium text-muted-foreground hover:text-red-600 disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+              )}
+            </div>
+            <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+              <div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} />
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {`${l.done} feitas · ${l.pending} por ligar · ${l.waiting} à espera de autorização · ${l.failed} sem chamada`}
+            </p>
+          </div>
+        );
+      })}
     </div>
   );
 }

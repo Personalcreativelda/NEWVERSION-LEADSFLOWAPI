@@ -335,6 +335,18 @@ Há um emulador `Medium_Phone_API_37.0`.
   `VOICE_RETRY_HOURS`=3 h; `retry_no_answer=false` desliga). `voiceCallbackWorker` (1 min) liga dentro da agenda do agente,
   com minutos e autorização; sem autorização pede-a por mensagem e fica `waiting_permission` até o "sim" do cliente
   (`releaseWaitingCallbacks`). Nunca a "nao-contactar"/"sem-interesse" nem convertido/perdido. `DISABLE_VOICE_CALLBACKS=true` desliga.
+- Passar a uma pessoa (`passar_equipa`, `call_config.human_transfer` ligado por omissão): marca `metadata.human_requested_at`, aviso no
+  sino/telemóvel e devolve `waitHuman` à ponte (espera `VOICE_HUMAN_WAIT_SECONDS`=40 s com `user_activity` para o agente não desligar por
+  silêncio; sem ninguém, `user_message` e o agente volta a falar). A pessoa atende em Agentes de voz (`JoinCallModal`: microfone, WebRTC do
+  navegador/app) → `POST /api/whatsapp-calls/calls/:id/join` → ponte `/calls/:id/human` (`human-leg.js`). O agente só sai quando o áudio da
+  pessoa liga; voz do cliente → pessoa (Opus reencaminhado), voz da pessoa → cliente (misturada com o som de fundo). O cliente fica na mesma
+  chamada e no mesmo número. Se a pessoa sair, a chamada termina (`human_left` → terminate na Meta).
+- Listas de chamadas (`services/voice-call-lists.service.ts`, `CallListModal`): números colados/CSV ou leads por etiqueta/etapa (até 1000) →
+  `voice_callbacks` com `source = 'list'` e `metadata` (list_id, primeira frase com {nome}, pedido de autorização). O trabalhador liga UMA de
+  cada vez por conta; sem autorização envia o pedido (mensagem com a janela aberta; fora dela o modelo aprovado com `call_permission_request`,
+  variáveis com {nome}) e fica `waiting_permission` (falha ao fim de 7 dias). Progresso no GET → `lists`.
+- Modelos com pedido de autorização de chamada: `call_permission: true` → componente `{ type: 'call_permission_request' }` (marketing ou
+  utilidade, sem outros botões). Modelos prontos para a primeira mensagem em `settings/templatePresets.ts` ("Novo modelo" → em branco ou pronto).
 - Som de fundo (`voice-bridge/src/ambience.js`, gerado na ponte, sem ficheiros): `call_config.ambience = { type: none|sala|escritorio|atendimento|cafe, volume: baixo|medio|alto, typing }` (`readAmbience`), enviado em `POST /calls` e `/calls/outbound`. Misturado no `nextFrame` por baixo da voz (baixa quando o agente fala); `typing` = teclado só enquanto uma ação corre (mínimo 1,2 s). Ouvir no painel: `GET /api/whatsapp-calls/ambience/preview` → ponte `/ambience/preview` (WAV). Agentes prontos começam com escritório baixo + teclado.
 - Sincronização voz ↔ texto e equipas de agentes (o cliente não nota nada):
   - Memória: ao atender/ligar, `callMemory` (etapa, etiquetas, notas, marcações, últimas mensagens do WhatsApp e chamadas

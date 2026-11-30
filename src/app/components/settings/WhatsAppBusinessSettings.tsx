@@ -3,7 +3,8 @@ import { toast } from 'sonner';
 import { MessageCircle, Plus, RefreshCw } from 'lucide-react';
 import { AppModal } from '../base/AppModal';
 import { EmptyState } from '../base/EmptyState';
-import { ChoiceList } from '../base/ChoiceList';
+import { CheckList, ChoiceList } from '../base/ChoiceList';
+import { TEMPLATE_PRESETS } from './templatePresets';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Textarea } from '../ui/textarea';
@@ -444,6 +445,8 @@ function TemplatesTab({ channelId }: { channelId: string }) {
   const [search, setSearch] = useState('');
   const [creating, setCreating] = useState(false);
   const [viewing, setViewing] = useState<WaTemplate | null>(null);
+  // Modelo escolhido para criar (em branco ou pronto)
+  const [draft, setDraft] = useState<NewTemplate | null>(null);
   const [editingTpl, setEditingTpl] = useState<WaTemplate | null>(null);
 
   const load = useCallback(() => {
@@ -524,11 +527,18 @@ function TemplatesTab({ channelId }: { channelId: string }) {
         </ul>
       )}
 
-      {creating && (
+      {creating && !draft && (
+        <PresetPicker
+          onClose={() => setCreating(false)}
+          onPick={(t) => setDraft(t)}
+        />
+      )}
+      {creating && draft && (
         <NewTemplateModal
           channelId={channelId}
-          onClose={() => setCreating(false)}
-          onCreated={(t) => { setCreating(false); setTemplates((list) => [t, ...(list || [])]); setFilter('all'); }}
+          initial={draft}
+          onClose={() => { setCreating(false); setDraft(null); }}
+          onCreated={(t) => { setCreating(false); setDraft(null); setTemplates((list) => [t, ...(list || [])]); setFilter('all'); }}
         />
       )}
       {editingTpl && (
@@ -609,12 +619,47 @@ function TemplateModal({ template, onClose, onDelete, onEdit }: { template: WaTe
   );
 }
 
+const EMPTY_TEMPLATE: NewTemplate = { name: '', category: 'UTILITY', language: 'pt_PT', header: '', body: '', footer: '', examples: [], buttons: [] };
+
+/** Novo modelo: em branco ou um dos prontos (primeira mensagem, pedido de chamada…), editável antes de enviar */
+function PresetPicker({ onClose, onPick }: { onClose: () => void; onPick: (t: NewTemplate) => void }) {
+  const fill = (t: NewTemplate) => t.body.replace(/\{\{(\d+)\}\}/g, (m, n) => t.examples?.[Number(n) - 1] || m);
+  return (
+    <AppModal
+      open
+      onOpenChange={(open) => { if (!open) onClose(); }}
+      size="lg"
+      logo={<LogoBox brand="whatsapp" />}
+      title="Novo modelo"
+    >
+      <ul className="divide-y divide-border rounded-xl border border-border">
+        <li>
+          <button type="button" onClick={() => onPick(EMPTY_TEMPLATE)} className="w-full px-4 py-3 text-left text-sm font-medium text-foreground transition-colors hover:bg-muted/50">
+            Em branco
+          </button>
+        </li>
+        {TEMPLATE_PRESETS.map((p) => (
+          <li key={p.id}>
+            <button type="button" onClick={() => onPick(p.template)} className="w-full space-y-0.5 px-4 py-3 text-left transition-colors hover:bg-muted/50">
+              <span className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium text-foreground">{p.title}</span>
+                <span className="shrink-0 text-xs text-muted-foreground">{CATEGORY_LABEL[p.template.category]}</span>
+              </span>
+              <span className="line-clamp-2 block text-sm text-muted-foreground" translate="no">{fill(p.template)}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </AppModal>
+  );
+}
+
 /** Criar (ou editar) um modelo. Ao editar, o nome e o idioma ficam como estão (regra da Meta). */
-function NewTemplateModal({ channelId, onClose, onCreated, editing }: {
-  channelId: string; onClose: () => void; onCreated: (t: WaTemplate) => void; editing?: WaTemplate;
+function NewTemplateModal({ channelId, onClose, onCreated, editing, initial }: {
+  channelId: string; onClose: () => void; onCreated: (t: WaTemplate) => void; editing?: WaTemplate; initial?: NewTemplate;
 }) {
   const [form, setForm] = useState<NewTemplate>(() => {
-    if (!editing) return { name: '', category: 'UTILITY', language: 'pt_PT', header: '', body: '', footer: '', examples: [], buttons: [] };
+    if (!editing) return initial ? { ...initial, examples: [...(initial.examples || [])], buttons: [...(initial.buttons || [])] } : EMPTY_TEMPLATE;
     const c = (type: string) => editing.components.find((x) => x.type === type) as any;
     const header = c('HEADER');
     return {
@@ -626,6 +671,7 @@ function NewTemplateModal({ channelId, onClose, onCreated, editing }: {
       footer: c('FOOTER')?.text || '',
       examples: c('BODY')?.example?.body_text?.[0] || [],
       buttons: (c('BUTTONS')?.buttons || []).map((b: any) => ({ type: b.type, text: b.text, url: b.url, phone: b.phone_number })),
+      call_permission: editing.components.some((x) => /call_permission/i.test(String(x.type))),
     };
   });
   const [saving, setSaving] = useState(false);
@@ -652,6 +698,7 @@ function NewTemplateModal({ channelId, onClose, onCreated, editing }: {
           { type: 'BODY' as const, text: form.body },
           ...(form.footer ? [{ type: 'FOOTER' as const, text: form.footer }] : []),
           ...(buttons.length ? [{ type: 'BUTTONS' as const, buttons: buttons.map((b) => ({ type: b.type, text: b.text })) }] : []),
+          ...(form.call_permission ? [{ type: 'call_permission_request' as const }] : []),
         ],
         rejected_reason: null,
         quality: null,
@@ -743,6 +790,15 @@ function NewTemplateModal({ channelId, onClose, onCreated, editing }: {
           <Input maxLength={60} value={form.footer} onChange={(e) => set({ footer: e.target.value })} />
         </Field>
 
+        {form.category !== 'AUTHENTICATION' && (
+          <CheckList
+            items={[{ value: 'call', label: 'Pedir autorização para ligar pelo WhatsApp' }]}
+            selected={form.call_permission ? ['call'] : []}
+            onToggle={() => set({ call_permission: !form.call_permission, ...(!form.call_permission ? { buttons: [] } : {}) })}
+          />
+        )}
+
+        {!form.call_permission && (
         <div className="space-y-2">
           <div className="flex items-baseline justify-between">
             <span className="text-sm font-medium text-foreground">Botões (opcional)</span>
@@ -768,6 +824,7 @@ function NewTemplateModal({ channelId, onClose, onCreated, editing }: {
             </div>
           ))}
         </div>
+        )}
 
         <div className="space-y-1.5">
           <span className="text-sm font-medium text-foreground">Pré-visualização</span>
@@ -776,7 +833,7 @@ function NewTemplateModal({ channelId, onClose, onCreated, editing }: {
             header={form.header}
             body={form.body.replace(/\{\{(\d+)\}\}/g, (m, n) => form.examples?.[variables.indexOf(Number(n))] || m)}
             footer={form.footer}
-            buttons={buttons}
+            buttons={form.call_permission ? [{ text: 'Permitir chamadas' }] : buttons}
           />
         </div>
       </div>

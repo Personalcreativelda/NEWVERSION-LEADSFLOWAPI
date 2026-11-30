@@ -126,7 +126,7 @@ const TOOLS: { name: string; description: string; parameters: any }[] = [
   },
   {
     name: 'passar_equipa',
-    description: 'Avisa a equipa que este cliente precisa de uma pessoa (pediu para falar com alguém, reclamação, caso que não sabes resolver).',
+    description: 'Chama uma pessoa da equipa para esta chamada (o cliente pediu para falar com alguém, reclamação, caso que não sabes resolver). Segue o que o resultado disser.',
     parameters: { type: 'object', properties: { motivo: str('Porque precisa da equipa') }, required: ['motivo'] },
   },
 ];
@@ -161,7 +161,7 @@ const HINTS: Record<string, string> = {
   contacto: 'Guarda nome, email e o que ele procura com guardar_contacto.',
   conversoes: 'Quando houver uma compra ou outra conversão, usa registar_conversao.',
   mensagens: 'Se ele pedir um link ou informação por escrito, usa enviar_mensagem.',
-  equipa: 'Se pedir uma pessoa ou não souberes resolver, usa passar_equipa e diz que a equipa vai contactá-lo.',
+  equipa: 'Se pedir uma pessoa ou não souberes resolver, usa passar_equipa e segue o que o resultado disser (normalmente: pedir ao cliente que aguarde um momento na linha e ficar em silêncio). Se depois te disserem que ninguém pode atender, pede desculpa e propõe agendar uma chamada ou a equipa responder por mensagem.',
   chamadas: 'Se o cliente não puder falar agora ou pedir para ligar mais tarde, combina o dia e a hora e usa agendar_chamada.',
 };
 
@@ -439,7 +439,12 @@ async function handoffToColleague(ctx: CallContext, p: any): Promise<{ result: s
   };
 }
 
-export async function runVoiceTool(callKey: string, tool: string, params: any): Promise<{ result: string; is_error: boolean; handoff?: VoiceHandoff }> {
+/** Espera por uma pessoa da equipa (a ponte devolve a palavra ao agente se ninguém entrar a tempo) */
+export const HUMAN_WAIT_SECONDS = Number(process.env.VOICE_HUMAN_WAIT_SECONDS) || 40;
+
+export async function runVoiceTool(callKey: string, tool: string, params: any): Promise<{
+  result: string; is_error: boolean; handoff?: VoiceHandoff; waitHuman?: { seconds: number; fallback: string };
+}> {
   const ok = (result: string) => ({ result, is_error: false });
   const fail = (result: string) => ({ result, is_error: true });
   try {
@@ -588,12 +593,29 @@ export async function runVoiceTool(callKey: string, tool: string, params: any): 
       case 'passar_equipa': {
         const why = String(p.motivo || '').trim().slice(0, 500) || 'Pediu para falar com alguém';
         await note(ctx, `📞 ${ctx.agentName} pediu a ajuda da equipa: ${why}`, { handoff: true });
+        // Passar a chamada a uma pessoa (atende no LeadsFlow, na mesma chamada): ligado por omissão
+        const live = ctx.agentConfig.human_transfer !== false;
+        if (live) {
+          await query(
+            `UPDATE voice_agent_calls SET metadata = metadata || $2::jsonb WHERE id = $1`,
+            [ctx.callId, JSON.stringify({ human_requested_at: new Date().toISOString(), human_reason: why })],
+          );
+        }
         await notificationsService.createNotification(
-          ctx.userId, 'voice_handoff', `${ctx.leadName} precisa da equipa`, why, 'phone',
-          { leadId: ctx.leadId, conversationId: ctx.conversationId },
-          { actionUrl: '/dashboard/inbox', priority: 'high' },
+          ctx.userId, 'voice_handoff',
+          live ? `${ctx.leadName} quer falar com alguém agora` : `${ctx.leadName} precisa da equipa`,
+          live ? `Em chamada com ${ctx.agentName}: ${why}. Atenda em Agentes de voz.` : why, 'phone',
+          { leadId: ctx.leadId, conversationId: ctx.conversationId, callId: ctx.callId },
+          { actionUrl: live ? '/dashboard/voice-agents' : '/dashboard/inbox', priority: 'high' },
         ).catch(() => {});
-        return ok('A equipa foi avisada.');
+        if (!live) return ok('A equipa foi avisada e vai contactar o cliente. Diz-lhe isso.');
+        return {
+          ...ok('A equipa foi chamada para esta chamada. Diz ao cliente, numa frase curta, que vais passar a um colega e que aguarde um momento na linha. Depois fica em silêncio até alguém entrar.'),
+          waitHuman: {
+            seconds: HUMAN_WAIT_SECONDS,
+            fallback: '[Sistema] Ninguém da equipa pode atender agora. Pede desculpa pela espera e propõe agendar uma chamada (agendar_chamada) ou a equipa responder por mensagem.',
+          },
+        };
       }
       default:
         return fail('Ferramenta desconhecida.');

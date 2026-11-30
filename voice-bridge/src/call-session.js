@@ -10,6 +10,7 @@
 import { MediaStreamTrack, RTCPeerConnection, RtpHeader, RtpPacket, useOPUS } from 'werift';
 import WebSocket from 'ws';
 import { Ambience } from './ambience.js';
+import { HumanLeg } from './human-leg.js';
 import {
   FRAME_MS, FRAME_SAMPLES, OpusCodec, agentAudioToWebrtc, webrtcToAgentAudio,
 } from './audio.js';
@@ -18,6 +19,7 @@ const INPUT_CHUNK_SAMPLES = 4800;     // 100 ms a 48 kHz por mensagem enviada ao
 const MAX_INPUT_BACKLOG = 48000;      // antes de o agente estar pronto guarda no máximo 1 s
 const ICE_GATHER_TIMEOUT_MS = 3000;
 const SILENCE = new Int16Array(FRAME_SAMPLES);
+const MAX_HUMAN_BACKLOG = 48000 * 0.3; // voz da equipa em espera: no máximo 300 ms (sem atraso a crescer)
 
 export class CallSession {
   /**
@@ -53,6 +55,9 @@ export class CallSession {
     this.ambience = amb?.active ? amb : null;
     /** Ações a correr agora (ouve-se teclado enquanto > 0) */
     this.toolsRunning = 0;
+    /** Pessoa da equipa na chamada (o agente sai quando o áudio dela liga) */
+    this.human = null;
+    this.humanActive = false;
     this.log = opts.log || ((...a) => console.log(`[call ${this.callId}]`, ...a));
 
     this.codec = new OpusCodec();
@@ -160,6 +165,8 @@ export class CallSession {
   onRemoteRtp(rtp) {
     if (this.state === 'ended' || !rtp?.payload?.length) return;
     this.stats.rtpIn += 1;
+    // Com uma pessoa da equipa na chamada, a voz do cliente vai para ela (o agente já saiu)
+    if (this.humanActive) { this.human?.forward(rtp); return; }
     const pcm = this.codec.decode(rtp.payload);
     if (!pcm.length) return;
     this.inputChunks.push(pcm);
@@ -243,6 +250,90 @@ export class CallSession {
     } catch (err) {
       this.log('Erro ao enviar áudio:', err?.message);
     }
+  }
+
+  // ── Pessoa da equipa ───────────────────────────────────────────────────────
+  /**
+   * Uma pessoa da equipa entra na chamada (oferta WebRTC do navegador/app). Devolve a resposta SDP.
+   * O agente continua a falar até o áudio da pessoa ligar; só então sai (se nunca ligar, nada muda).
+   */
+  async attachHuman(offerSdp) {
+    if (this.state !== 'live') throw new Error('A chamada não está em curso');
+    if (this.humanActive) throw new Error('Já está alguém da equipa nesta chamada');
+    this.human?.close('replaced');
+    const leg = new HumanLeg({
+      peerConfig: this.peerConfig,
+      log: this.log,
+      onAudio: (pcm) => this.onHumanAudio(leg, pcm),
+      onConnected: () => this.switchToHuman(leg),
+      onClosed: (reason) => {
+        if (this.human !== leg) return;
+        this.human = null;
+        // Depois de a pessoa entrar, se ela sair a chamada termina (o agente já não está)
+        if (this.humanActive) this.end(reason);
+      },
+    });
+    this.human = leg;
+    try {
+      return await leg.answer(offerSdp);
+    } catch (err) {
+      leg.close('human_failed');
+      throw err;
+    }
+  }
+
+  /** O áudio da pessoa ligou: o agente sai (corta o que tinha por dizer) e a conversa segue com ela */
+  switchToHuman(leg) {
+    if (this.state === 'ended' || this.human !== leg || this.humanActive) return;
+    this.humanActive = true;
+    clearTimeout(this.humanWaitTimer);
+    clearInterval(this.holdTimer);
+    if (this.conversationId) this.conversationIds.push(this.conversationId);
+    this.conversationId = null;
+    const old = this.ws;
+    this.ws = null;
+    try { old?.close(); } catch { /* já fechado */ }
+    this.agentReady = false;
+    this.queue = [];
+    this.inputChunks = [];
+    this.inputSamples = 0;
+    this.toolsRunning = 0;
+    this.transcript.push({ role: 'agent', message: '[A chamada passou para uma pessoa da equipa]', at: this.elapsed() });
+    this.stats.human = true;
+    this.log('Pessoa da equipa na chamada');
+  }
+
+  onHumanAudio(leg, pcm) {
+    if (!this.humanActive || this.human !== leg || this.state !== 'live') return;
+    this.enqueue(pcm);
+    let queued = this.queue.reduce((n, c) => n + c.samples.length - c.offset, 0);
+    while (queued > MAX_HUMAN_BACKLOG && this.queue.length > 1) {
+      const c = this.queue.shift();
+      queued -= c.samples.length - c.offset;
+    }
+  }
+
+  /**
+   * O agente pediu uma pessoa: espera por ela. Se ninguém entrar a tempo, o agente volta a falar
+   * (pede desculpa e combina outra forma: agendar chamada, mensagem).
+   */
+  waitForHuman({ seconds = 40, fallback } = {}) {
+    clearTimeout(this.humanWaitTimer);
+    clearInterval(this.holdTimer);
+    // Cliente calado à espera: sinais de atividade para o agente não desligar por silêncio
+    this.holdTimer = setInterval(() => {
+      if (this.humanActive || this.state !== 'live') return clearInterval(this.holdTimer);
+      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'user_activity' }));
+    }, 5000);
+    this.humanWaitTimer = setTimeout(() => {
+      clearInterval(this.holdTimer);
+      if (this.humanActive || this.state !== 'live' || this.ws?.readyState !== WebSocket.OPEN) return;
+      this.log('Ninguém da equipa entrou a tempo');
+      this.ws.send(JSON.stringify({
+        type: 'user_message',
+        text: fallback || '[Sistema] Ninguém da equipa pode atender agora. Pede desculpa pela espera e combina outra forma: agendar uma chamada ou a equipa responder por mensagem.',
+      }));
+    }, Math.min(Math.max(Number(seconds) || 40, 10), 120) * 1000);
   }
 
   // ── ElevenLabs ─────────────────────────────────────────────────────────────
@@ -369,6 +460,8 @@ export class CallSession {
         out = { result: 'Não foi possível concluir agora.', is_error: true };
       }
     }
+    // Pediu uma pessoa: a equipa foi avisada; se ninguém entrar a tempo o agente volta a falar
+    if (out?.waitHuman) this.waitForHuman(out.waitHuman);
     // Passagem a um colega: troca de agente em vez de devolver o resultado ao anterior
     if (out?.handoff) {
       this.switchAgent(out.handoff);
@@ -391,6 +484,11 @@ export class CallSession {
     this.state = 'ended';
     clearInterval(this.pacer);
     clearTimeout(this.maxTimer);
+    clearTimeout(this.humanWaitTimer);
+    clearInterval(this.holdTimer);
+    const leg = this.human;
+    this.human = null;
+    leg?.close('ended');
     try { this.ws?.close(); } catch { /* já fechado */ }
     try { this.pc?.close(); } catch { /* já fechado */ }
     this.codec.close();
@@ -405,6 +503,7 @@ export class CallSession {
       transcript: this.transcript,
       startedAt: this.startedAt?.toISOString() || null,
       endedAt: endedAt.toISOString(),
+      humanJoined: this.humanActive,
       durationSecs: this.startedAt ? Math.round((endedAt.getTime() - this.startedAt.getTime()) / 1000) : 0,
       stats: this.stats,
     });

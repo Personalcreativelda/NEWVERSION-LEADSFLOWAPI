@@ -14,7 +14,7 @@ import { callAllowance, callerBlocked, notifyUsageThresholds } from './voice-usa
 import { notificationsService } from './notifications.service';
 import { cloudChannelForNumber } from './channels.service';
 import { releaseWaitingCallbacks, retryIfUnanswered } from './voice-followup.service';
-import { cloudRecipient } from './whatsapp-cloud.service';
+import { cloudRecipient, sendCloudTemplate } from './whatsapp-cloud.service';
 import { SERVICE_WINDOW_MS } from './whatsapp-window.service';
 import { callContext, callMemory, defaultToolGroups, noteCallInConversation, toolsPrompt, voiceToolIds } from './voice-tools.service';
 
@@ -294,7 +294,7 @@ export async function agentSessionUrl(userId: string, agentRow: any): Promise<st
 }
 
 /** Sobe quando CALL_STYLE/agentBody mudam: os agentes com versão anterior são atualizados ao arrancar */
-export const AGENT_PROMPT_VERSION = 7;
+export const AGENT_PROMPT_VERSION = 8;
 
 export async function resyncManagedAgents(): Promise<void> {
   if (!platformKey()) return;
@@ -687,7 +687,7 @@ export class WhatsAppCallsService {
     );
 
     const meta = parse(row.metadata);
-    if (['agent_closed', 'max_duration', 'media_failed'].includes(result.reason) && meta.phone_number_id) {
+    if (['agent_closed', 'max_duration', 'media_failed', 'human_left', 'human_failed'].includes(result.reason) && meta.phone_number_id) {
       const ch = (await query('SELECT * FROM channels WHERE id = $1', [meta.channel_id])).rows[0];
       const token = ch?.credentials?.access_token;
       if (token) await callAction(meta.phone_number_id, token, row.call_provider_id, 'terminate').catch(() => {});
@@ -875,11 +875,29 @@ export class WhatsAppCallsService {
   }
 
   /**
-   * Pede autorização para ligar (mensagem interativa "call_permission_request"). Só com a janela de
-   * 24 horas aberta (o cliente escreveu nas últimas 24 h); a Meta deixa 1 pedido por dia e 2 por semana.
+   * Pede autorização para ligar. Com a janela de 24 horas aberta: mensagem interativa "call_permission_request".
+   * Fora dela só com um modelo aprovado que tenha o pedido de autorização (template). A Meta deixa 1 pedido
+   * por dia e 2 por semana (os dois tipos contam).
    */
-  async requestPermission(userId: string, channelId: string, toRaw: string, text?: string) {
-    const target = (await this.resolveCallTargets(userId, channelId, toRaw)).open;
+  async requestPermission(userId: string, channelId: string, toRaw: string, text?: string,
+    template?: { name: string; language: string; params: string[] } | null) {
+    const targets = await this.resolveCallTargets(userId, channelId, toRaw);
+    const target = targets.open;
+    if (!target && template) {
+      const sel = targets.selected;
+      const res = await sendCloudTemplate(sel.channel.credentials, sel.to, {
+        name: template.name, language: template.language, params: template.params.filter(Boolean),
+      });
+      if (sel.conversation) {
+        await query(
+          `INSERT INTO messages (user_id, conversation_id, lead_id, direction, channel, content, status, external_id, metadata)
+           VALUES ($1, $2, $3, 'out', 'whatsapp_cloud', $4, 'pending', $5, $6)`,
+          [userId, sel.conversation.id, sel.conversation.lead_id, `📞 Pedido de autorização (${template.name})`, res?.messages?.[0]?.id || null,
+            JSON.stringify({ source: 'call_permission_request', template: template.name })],
+        ).catch(() => {});
+      }
+      return { ok: true, channel_id: sel.channel.id, to: sel.to, via: 'template' };
+    }
     if (!target) {
       throw new WhatsAppCallError('O cliente não escreveu nas últimas 24 horas. Peça-lhe que mande uma mensagem e depois peça autorização.', 422);
     }
@@ -969,6 +987,29 @@ export class WhatsAppCallsService {
 export const whatsappCallsService = new WhatsAppCallsService();
 
 /** Gravação da chamada (MP3, as duas vozes) guardada pelo ElevenLabs. null = sem gravação. */
+/**
+ * Uma pessoa da equipa entra numa chamada em curso pelo LeadsFlow (WebRTC do navegador/app → ponte).
+ * O cliente fica na mesma chamada e no mesmo número; o agente sai quando o áudio da pessoa liga.
+ */
+export async function joinCall(userId: string, callId: string, sdp: string): Promise<{ sdp: string }> {
+  if (!bridgeConfigured()) throw new WhatsAppCallError('Ainda não disponível', 403);
+  if (!/^v=0/.test(String(sdp || '')) || sdp.length > 20000) throw new WhatsAppCallError('Pedido inválido');
+  const row = (await query(
+    `SELECT * FROM voice_agent_calls WHERE id = $1 AND user_id = $2 AND metadata->>'source' = 'whatsapp_call'`,
+    [callId, userId],
+  )).rows[0];
+  if (!row) throw new WhatsAppCallError('Chamada não encontrada', 404);
+  if (row.status !== 'answered') throw new WhatsAppCallError(row.status === 'ringing' || row.status === 'initiated' ? 'A chamada ainda não foi atendida' : 'Esta chamada já terminou', 409);
+  const meta = parse(row.metadata);
+  if (meta.human_joined_at) throw new WhatsAppCallError('Já está alguém da equipa nesta chamada', 409);
+  const answer = await bridge('POST', `/calls/${encodeURIComponent(bridgeKey(row, row.call_provider_id || row.id))}/human`, { sdp });
+  await query(
+    `UPDATE voice_agent_calls SET metadata = metadata || $2::jsonb WHERE id = $1`,
+    [row.id, JSON.stringify({ human_joined_at: new Date().toISOString(), human_user_id: userId })],
+  );
+  return { sdp: String(answer.sdp || '') };
+}
+
 /**
  * Desligar pelo painel uma chamada em curso (ou a tocar): termina na Meta e fecha o agente na ponte.
  * A ponte avisa o fim como sempre (transcrição, duração, nota na conversa e follow-up).

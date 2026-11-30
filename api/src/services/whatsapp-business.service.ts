@@ -226,6 +226,12 @@ function buildTemplateComponents(input: any): any[] {
       }
       return { type: 'QUICK_REPLY', text };
     });
+  // Pedido de autorização de chamada (o cliente responde "Permitir" no próprio modelo): só marketing/utilidade
+  if (input.call_permission) {
+    if (buttons.length) throw new WhatsAppBusinessError('Um modelo com pedido de autorização de chamada não leva outros botões.');
+    if (String(input.category || '').toUpperCase() === 'AUTHENTICATION') throw new WhatsAppBusinessError('O pedido de autorização de chamada é para modelos de marketing ou utilidade.');
+    components.push({ type: 'call_permission_request' });
+  }
   if (buttons.length) components.push({ type: 'BUTTONS', buttons });
   return components;
 }

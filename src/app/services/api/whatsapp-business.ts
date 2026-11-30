@@ -50,7 +50,8 @@ export interface WaProfile {
 }
 
 export interface WaTemplateComponent {
-  type: 'HEADER' | 'BODY' | 'FOOTER' | 'BUTTONS';
+  /** call_permission_request = pedido de autorização de chamada */
+  type: 'HEADER' | 'BODY' | 'FOOTER' | 'BUTTONS' | 'call_permission_request' | 'CALL_PERMISSION_REQUEST';
   format?: string;
   text?: string;
   buttons?: { type: string; text: string; url?: string; phone_number?: string }[];
@@ -76,6 +77,8 @@ export interface NewTemplate {
   examples?: string[];
   footer?: string;
   buttons?: { type: 'QUICK_REPLY' | 'URL' | 'PHONE_NUMBER'; text: string; url?: string; phone?: string }[];
+  /** Pedido de autorização de chamada (o cliente autoriza no próprio modelo; sem outros botões) */
+  call_permission?: boolean;
 }
 
 export const whatsappBusinessApi = {
