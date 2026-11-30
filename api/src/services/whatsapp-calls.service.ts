@@ -993,9 +993,19 @@ export const whatsappCallsService = new WhatsAppCallsService();
  * Uma pessoa da equipa entra numa chamada em curso pelo LeadsFlow (WebRTC do navegador/app → ponte).
  * O cliente fica na mesma chamada e no mesmo número; o agente sai quando o áudio da pessoa liga.
  */
-/** Clientes em linha à espera de uma pessoa (popup ao abrir o LeadsFlow) */
+/**
+ * Clientes em linha à espera de uma pessoa (popup em qualquer página). live = há uma chamada em curso:
+ * o painel pergunta mais vezes enquanto for verdade (não depende só da ligação em tempo real).
+ */
 export async function waitingHumanCalls(userId: string) {
-  return (await query(
+  const live = (await query(
+    `SELECT 1 FROM voice_agent_calls
+      WHERE user_id = $1 AND status IN ('initiated', 'ringing', 'answered') AND metadata->>'source' = 'whatsapp_call'
+        AND created_at > NOW() - INTERVAL '40 minutes' LIMIT 1`,
+    [userId],
+  )).rows.length > 0;
+  if (!live) return { waiting: [], live };
+  const waiting = (await query(
     `SELECT id AS "callId", phone_number AS phone, metadata->>'caller_name' AS name, metadata->>'human_reason' AS reason
        FROM voice_agent_calls
       WHERE user_id = $1 AND status = 'answered' AND metadata->>'source' = 'whatsapp_call'
@@ -1004,6 +1014,7 @@ export async function waitingHumanCalls(userId: string) {
       ORDER BY created_at DESC LIMIT 5`,
     [userId],
   )).rows;
+  return { waiting, live };
 }
 
 export async function joinCall(userId: string, callId: string, sdp: string): Promise<{ sdp: string }> {

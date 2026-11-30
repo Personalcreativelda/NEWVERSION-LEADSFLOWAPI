@@ -288,7 +288,7 @@ export const voiceAgentsApi = {
   },
 
   /** Clientes em linha à espera de uma pessoa da equipa */
-  async waitingHuman(): Promise<{ callId: string; name: string | null; phone: string; reason: string | null }[]> {
+  async waitingHuman(): Promise<{ waiting: { callId: string; name: string | null; phone: string; reason: string | null }[]; live: boolean }> {
     const response = await api.get('/whatsapp-calls/waiting', { noOffline: true } as any);
     return response.data;
   },

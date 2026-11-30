@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { PhoneIncoming } from 'lucide-react';
 import { AppModal } from '../base/AppModal';
 import { Button } from '../ui/button';
-import { useWebSocket } from '../../hooks/useWebSocket';
+import { isSocketConnected, useWebSocket } from '../../hooks/useWebSocket';
 import { voiceAgentsApi } from '../../services/api/voice-agents';
 import { JoinCallModal } from './JoinCallModal';
 import { fmtPhone } from './WhatsAppCallsPanel';
@@ -56,11 +56,27 @@ export function IncomingHumanCall() {
   }, []);
   const remove = useCallback((callId: string) => setQueue((q) => q.filter((x) => x.callId !== callId)), []);
 
+  // Também pergunta à API (não depende só do tempo real): a cada 5 s com uma chamada em curso,
+  // senão a cada 30 s (60 s com a ligação em tempo real ativa)
+  const [live, setLive] = useState(false);
   const check = useCallback(() => {
-    voiceAgentsApi.waitingHuman().then((list) => list.forEach(add)).catch(() => {});
+    if (document.visibilityState === 'hidden') return;
+    voiceAgentsApi.waitingHuman()
+      .then((r) => { setLive(!!r?.live); (r?.waiting || []).forEach(add); })
+      .catch(() => {});
   }, [add]);
 
   useEffect(() => { check(); }, [check]);
+  useEffect(() => {
+    const t = setInterval(check, live ? 5000 : isSocketConnected() ? 60_000 : 30_000);
+    return () => clearInterval(t);
+  }, [check, live]);
+  // Só em desenvolvimento: simular um pedido na consola (window.__lfHumanCall({ callId, name, phone, reason }))
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    (window as any).__lfHumanCall = add;
+    return () => { delete (window as any).__lfHumanCall; };
+  }, [add]);
   useWebSocket({
     onVoiceHumanRequest: add,
     onVoiceHumanDone: (d) => remove(d.callId),
