@@ -3,6 +3,8 @@
 // canal (Embedded Signup ou formulário manual) — permissões whatsapp_business_management
 // (gestão) e whatsapp_business_messaging (envio, nas rotas de mensagens).
 import { GRAPH_VERSION } from './meta-oauth.service';
+import { query } from '../database/connection';
+import { encryptCredentials } from '../utils/secret-box';
 
 const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
 const TIMEOUT_MS = 20_000;
@@ -37,9 +39,72 @@ async function graph(method: 'GET' | 'POST' | 'DELETE', path: string, token: str
     // Token expirado/revogado: o canal tem de ser ligado de novo
     if (err.code === 190) throw new WhatsAppBusinessError('O acesso à conta WhatsApp Business expirou. Ligue o canal de novo.', 401, 190);
     if (err.code === 200 || err.code === 10) throw new WhatsAppBusinessError('A app não tem permissão para esta conta WhatsApp Business.', 403, err.code);
+    // Conta/objeto que o token não vê (ex.: canal ligado com o ID de outra conta)
+    if (err.code === 100 && /does not exist|Unsupported (get|post) request/i.test(String(err.message || ''))) {
+      throw new WhatsAppBusinessError('A conta WhatsApp Business deste número não foi encontrada. Ligue o canal de novo pelo Facebook.', 404, err.code);
+    }
     throw new WhatsAppBusinessError(err.error_user_msg || err.message || `A Meta respondeu ${res.status}`, 400, err.code);
   }
   return data;
+}
+
+/**
+ * Conta WhatsApp Business onde está o número: confirma a indicada e, se não for, procura nas contas a
+ * que o token dá acesso (escopos do debug_token). null = não foi possível confirmar (mantém a indicada).
+ */
+export async function wabaOfNumber(phoneId: string, token: string, given: unknown): Promise<string | null> {
+  const hasNumber = async (waba: string) => {
+    try {
+      const r = await fetch(`${GRAPH}/${waba}/phone_numbers?fields=id&limit=100`, {
+        headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000),
+      });
+      const d: any = await r.json().catch(() => ({}));
+      return Array.isArray(d?.data) && d.data.some((n: any) => String(n.id) === phoneId);
+    } catch { return false; }
+  };
+  const first = String(given || '').replace(/\D/g, '');
+  if (first && await hasNumber(first)) return first;
+  try {
+    const app = `${process.env.META_APP_ID || ''}|${process.env.META_APP_SECRET || ''}`;
+    const r = await fetch(`${GRAPH}/debug_token?${new URLSearchParams({ input_token: token, access_token: app })}`, { signal: AbortSignal.timeout(15_000) });
+    const d: any = await r.json().catch(() => ({}));
+    const ids: string[] = Array.from(new Set((d?.data?.granular_scopes || [])
+      .filter((x: any) => /^whatsapp_business_(management|messaging)$/.test(x.scope))
+      .flatMap((x: any) => x.target_ids || []).map(String)));
+    for (const waba of ids) if (waba !== first && await hasNumber(waba)) return waba;
+  } catch { /* sem confirmação: fica a indicada */ }
+  return null;
+}
+
+// Contas já confirmadas (canal → WABA), para não perguntar à Meta em cada pedido
+const confirmedWaba = new Map<string, { waba: string; at: number }>();
+const CONFIRM_TTL_MS = 60 * 60_000;
+
+/**
+ * Credenciais de um canal whatsapp_cloud com a conta (WABA) certa. Canais antigos ou ligados à mão
+ * podiam ter um waba_id errado (a Meta responde "Object with ID … does not exist"): procura a conta onde
+ * está o número e corrige o canal. Sem número/token, igual a cloudCredentials.
+ */
+export async function ensureCloudCredentials(channel: any): Promise<CloudCredentials> {
+  const c = channel?.credentials || {};
+  const token = c.access_token || c.token;
+  const phoneId = String(c.phone_number_id || '');
+  if (channel?.type !== 'whatsapp_cloud' || !token || !phoneId || !channel?.id) return cloudCredentials(channel);
+  const given = String(c.waba_id || '');
+  const hit = confirmedWaba.get(channel.id);
+  if (hit && hit.waba === given && Date.now() - hit.at < CONFIRM_TTL_MS) return cloudCredentials(channel);
+  const real = await wabaOfNumber(phoneId, String(token), given);
+  if (real) {
+    confirmedWaba.set(channel.id, { waba: real, at: Date.now() });
+    if (real !== given) {
+      const next = { ...c, waba_id: real };
+      await query('UPDATE channels SET credentials = $1, updated_at = NOW() WHERE id = $2', [JSON.stringify(encryptCredentials(next)), channel.id])
+        .catch((err: any) => console.warn('[WhatsApp Business] Conta do canal não corrigida:', err?.message));
+      console.log(`[WhatsApp Business] Canal ${channel.id}: conta corrigida ${given || '(vazia)'} → ${real}`);
+      channel.credentials = next;
+    }
+  }
+  return cloudCredentials(channel);
 }
 
 /** Credenciais de um canal whatsapp_cloud, já validadas */

@@ -9,7 +9,7 @@ import { Router } from 'express';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.middleware';
 import { query } from '../database/connection';
 import { conversationWindow } from '../services/whatsapp-window.service';
-import { cloudCredentials, listTemplates, WhatsAppBusinessError } from '../services/whatsapp-business.service';
+import { ensureCloudCredentials, listTemplates, WhatsAppBusinessError } from '../services/whatsapp-business.service';
 import { CloudSendError, cloudRecipient, sendCloudTemplate } from '../services/whatsapp-cloud.service';
 import { drainBufferedStatuses } from '../services/cloud-status.service';
 import { getWebSocketService } from '../services/websocket.service';
@@ -64,7 +64,7 @@ router.get('/conversations/:id/whatsapp-window', async (req: AuthenticatedReques
 router.get('/conversations/:id/templates', async (req: AuthenticatedRequest, res) => {
   try {
     const { conv } = await cloudConversation(String(req.params.id), req.user!.id);
-    const all = await listTemplates(cloudCredentials({ type: 'whatsapp_cloud', credentials: conv.credentials }));
+    const all = await listTemplates(await ensureCloudCredentials({ id: conv.channel_id, type: 'whatsapp_cloud', credentials: conv.credentials }));
     res.json(all.filter((t: any) => t.status === 'APPROVED').map((t: any) => {
       const header = (t.components || []).find((c: any) => c.type === 'HEADER');
       const body = (t.components || []).find((c: any) => c.type === 'BODY');
@@ -108,7 +108,7 @@ router.post('/conversations/:id/send-template', async (req: AuthenticatedRequest
     }
 
     // O modelo tem de existir APROVADO neste número e idioma (evita o 132001 da Meta)
-    const creds = cloudCredentials({ type: 'whatsapp_cloud', credentials: conv.credentials });
+    const creds = await ensureCloudCredentials({ id: conv.channel_id, type: 'whatsapp_cloud', credentials: conv.credentials });
     const tpl = (await listTemplates(creds)).find((t: any) => t.name === name && t.language === language);
     if (!tpl) return res.status(400).json({ error: 'O modelo não existe neste número com esse idioma. Atualize a lista de modelos.' });
     if (tpl.status !== 'APPROVED') return res.status(400).json({ error: 'Este modelo ainda não está aprovado pela Meta.' });

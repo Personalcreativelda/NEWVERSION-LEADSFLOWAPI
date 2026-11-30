@@ -14,7 +14,7 @@ import { Router, type Response } from 'express';
 import type { AuthenticatedRequest } from '../middleware/auth.middleware';
 import { ChannelsService } from '../services/channels.service';
 import {
-  cloudCredentials,
+  ensureCloudCredentials,
   createTemplate,
   deleteTemplate,
   editTemplate,
@@ -34,7 +34,7 @@ const channelsService = new ChannelsService();
 async function credentialsFor(req: AuthenticatedRequest) {
   const channel = await channelsService.findById(String(req.params.channelId), req.user!.id);
   if (!channel) throw new WhatsAppBusinessError('Canal não encontrado.', 404);
-  return { channel, cred: cloudCredentials(channel) };
+  return { channel, cred: await ensureCloudCredentials(channel) };
 }
 
 function fail(res: Response, error: unknown) {
