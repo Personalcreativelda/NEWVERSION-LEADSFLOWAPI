@@ -11,7 +11,7 @@ import { api } from '../../../lib/api';
 import { formatMoney, formatNumber, formatRelativeDay } from '../../utils/format';
 import { formatLeadStatus } from '../dashboard/leadDisplay';
 import { cn } from '../ui/utils';
-import { AIReactivationModal } from '../remarketing/AIReactivationModal';
+import { AIReactivationModal, type FlowGroup } from '../remarketing/AIReactivationModal';
 
 export type Bucket = 'waiting_reply' | 'ready_to_close' | 'cooling' | 'never_contacted';
 
@@ -88,6 +88,8 @@ export default function AIInsightsPage({ onOpenConversation, onOpenLead, onNavig
   const [composers, setComposers] = useState<Record<string, Composer>>({});
   const [sent, setSent] = useState<Record<string, true>>({});
   const [reactivating, setReactivating] = useState(false);
+  // Grupo já escolhido ao abrir "Criar fluxo" (o cartão dos parados abre em "Parados")
+  const [startGroup, setStartGroup] = useState<FlowGroup | null>(null);
   const [view, setView] = useState<View>(() => {
     try { return localStorage.getItem(VIEW_KEY) === 'grid' ? 'grid' : 'list'; } catch { return 'list'; }
   });
@@ -188,13 +190,18 @@ export default function AIInsightsPage({ onOpenConversation, onOpenLead, onNavig
         title="Assistente de vendas IA"
         description="Quem precisa de si agora e o que lhe dizer"
         actions={
-          <PageAction
-            icon={RefreshCw}
-            label="Atualizar"
-            onClick={refresh}
-            disabled={loading}
-            className={loading ? '[&>svg]:animate-spin' : undefined}
-          />
+          <>
+            {queue && (
+              <PageAction icon={Workflow} label="Criar fluxo" onClick={() => { setStartGroup(null); setReactivating(true); }} />
+            )}
+            <PageAction
+              icon={RefreshCw}
+              label="Atualizar"
+              onClick={refresh}
+              disabled={loading}
+              className={loading ? '[&>svg]:animate-spin' : undefined}
+            />
+          </>
         }
       />
 
@@ -242,7 +249,12 @@ export default function AIInsightsPage({ onOpenConversation, onOpenLead, onNavig
             </div>
 
             <div className="flex min-h-9 items-center justify-between gap-3">
-              {queue.value_at_stake > 0 ? (
+              {/* Categoria escolhida: criar já o fluxo para estes leads */}
+              {filter && (queue.counts[filter] ?? 0) > 0 ? (
+                <Button variant="outline" onClick={() => { setStartGroup(filter); setReactivating(true); }}>
+                  {`Criar fluxo para estes ${formatNumber(queue.counts[filter] ?? 0)}`}
+                </Button>
+              ) : queue.value_at_stake > 0 ? (
                 <p className="min-w-0 text-sm text-muted-foreground">
                   <span className="font-semibold text-foreground tabular-nums">{formatMoney(queue.value_at_stake)}</span> em negócios à espera de si
                 </p>
@@ -324,7 +336,7 @@ export default function AIInsightsPage({ onOpenConversation, onOpenLead, onNavig
                 {queue.reactivation_flow ? (
                   onNavigate && <Button variant="outline" onClick={() => onNavigate('remarketing')}>Ver fluxo</Button>
                 ) : (
-                  <Button onClick={() => setReactivating(true)}>Criar fluxo com IA</Button>
+                  <Button onClick={() => { setStartGroup('stale'); setReactivating(true); }}>Criar fluxo com IA</Button>
                 )}
               </div>
             )}
@@ -335,6 +347,9 @@ export default function AIInsightsPage({ onOpenConversation, onOpenLead, onNavig
       <AIReactivationModal
         open={reactivating}
         onOpenChange={setReactivating}
+        group={startGroup || filter || (queue?.counts.waiting_reply ? 'waiting_reply' : 'stale')}
+        // Vindo de uma categoria (ou do cartão dos parados) vai direto ao fluxo; do cabeçalho, escolhe-se primeiro
+        counts={queue && !startGroup ? { ...queue.counts, stale: queue.stale } : undefined}
         onCreated={(active) => {
           if (!active && onNavigate) onNavigate('remarketing');
           else load();

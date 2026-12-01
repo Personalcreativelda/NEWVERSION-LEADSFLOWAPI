@@ -535,7 +535,7 @@ router.get('/opportunities', async (req: AuthenticatedRequest, res, next) => {
 // Rascunho de um fluxo de reativação para os leads parados (não grava nada)
 router.post('/reactivation-flow', async (req: AuthenticatedRequest, res, next) => {
   try {
-    res.json(await reactivationDraft(req.user!.id));
+    res.json(await reactivationDraft(req.user!.id, req.body?.group));
   } catch (err) {
     next(err);
   }

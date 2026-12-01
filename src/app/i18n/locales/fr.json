@@ -5301,5 +5301,11 @@
  "Lembrete de marcação": "Rappel de rendez-vous",
  "Cliente à espera": "Client en attente",
  "Agora não": "Pas maintenant",
- "passou a chamada": "a transféré l’appel"
+ "passou a chamada": "a transféré l’appel",
+ "Criar fluxo": "Créer un flux",
+ "Responder a quem espera": "Répondre à ceux qui attendent",
+ "Fechar negócios": "Conclure des ventes",
+ "Retomar conversas": "Reprendre les conversations",
+ "Parados há mais de 30 dias": "Inactifs depuis plus de 30 jours",
+ "Criar fluxo para estes {0}": "Créer un flux pour ces {0}"
 }

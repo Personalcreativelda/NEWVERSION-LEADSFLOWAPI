@@ -190,7 +190,7 @@ class ApiClient {
   aiRemarketing = {
     insights: () => this.request<any>('/api/ai-remarketing/insights'),
     opportunities: () => this.request<any>('/api/ai-remarketing/opportunities'),
-    reactivationFlow: () => this.request<any>('/api/ai-remarketing/reactivation-flow', { method: 'POST' }),
+    reactivationFlow: (group?: string) => this.request<any>('/api/ai-remarketing/reactivation-flow', { method: 'POST', body: JSON.stringify({ group: group || 'stale' }) }),
     analyze: () => this.request<any>('/api/ai-remarketing/analyze', { method: 'POST' }),
     leadScore: (leadId: string) => this.request<any>(`/api/ai-remarketing/lead/${leadId}/score`),
     generateMessage: (data: { leadId: string; bucket?: string }) =>

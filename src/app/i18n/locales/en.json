@@ -5301,5 +5301,11 @@
  "Lembrete de marcação": "Appointment reminder",
  "Cliente à espera": "Customer waiting",
  "Agora não": "Not now",
- "passou a chamada": "handed over the call"
+ "passou a chamada": "handed over the call",
+ "Criar fluxo": "Create flow",
+ "Responder a quem espera": "Reply to those waiting",
+ "Fechar negócios": "Close deals",
+ "Retomar conversas": "Resume conversations",
+ "Parados há mais de 30 dias": "Inactive for more than 30 days",
+ "Criar fluxo para estes {0}": "Create flow for these {0}"
 }

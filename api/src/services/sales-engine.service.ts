@@ -116,8 +116,8 @@ export function classify(lead: LeadActivity, now = Date.now()): Pick<Opportunity
   return null;
 }
 
-/** Lista priorizada, contagens por situação e quanto valor está em jogo */
-export async function salesOpportunities(userId: string) {
+/** Mensagens recebidas/enviadas de cada lead aberto (base da fila e dos fluxos por grupo) */
+async function leadActivity(userId: string): Promise<LeadActivity[]> {
   const res = await query(
     `SELECT l.id, l.name, l.status, l.deal_value, l.created_at,
             a.last_in, a.last_out, COALESCE(a.n_in, 0) AS n_in, COALESCE(a.n_out, 0) AS n_out
@@ -138,11 +138,16 @@ export async function salesOpportunities(userId: string) {
         AND NOT (COALESCE(l.tags, ARRAY[]::text[]) && $3::text[])`,
     [userId, CLOSED, NO_CONTACT_TAGS],
   );
+  return res.rows as LeadActivity[];
+}
 
+/** Lista priorizada, contagens por situação e quanto valor está em jogo */
+export async function salesOpportunities(userId: string) {
+  const rows = await leadActivity(userId);
   const now = Date.now();
   let stale = 0;
   const ranked: Opportunity[] = [];
-  for (const row of res.rows as LeadActivity[]) {
+  for (const row of rows) {
     const c = classify(row, now);
     if (!c) { stale += 1; continue; }
     ranked.push({
@@ -412,11 +417,76 @@ const REACH_OK = new Set(['whatsapp', 'telegram']);
 const REACH_TEMPLATE = new Set(['whatsapp_cloud']);
 const REACH_WINDOW = new Set(['instagram', 'facebook', 'messenger']);
 
+/** Para quem é o fluxo: parados há 30 dias ou uma das situações da fila */
+export type FlowGroup = 'stale' | Bucket;
+export const FLOW_GROUPS: FlowGroup[] = ['stale', 'waiting_reply', 'ready_to_close', 'cooling', 'never_contacted'];
+
+const GROUP_BRIEF: Record<FlowGroup, { who: string; first: string; fallback: Omit<ReactivationCopy, 'summary' | 'business_name'>; tag: string }> = {
+  stale: {
+    who: 'clientes que deixaram de falar com a empresa há mais de 30 dias',
+    first: 'Retoma o assunto mais comum dos clientes (do que eles perguntaram), com uma pergunta fácil de responder.',
+    fallback: { name: 'Reativar leads parados', first: '', audio: '', last: '' },
+    tag: '',
+  },
+  waiting_reply: {
+    who: 'clientes que escreveram à empresa e ficaram sem resposta',
+    first: 'Pede desculpa pela demora, responde de forma geral ao que eles costumam perguntar e pergunta como pode ajudar agora.',
+    fallback: {
+      name: 'Responder a quem espera',
+      first: 'Olá {{nome}}, peço desculpa pela demora em responder. Ainda posso ajudar com o que perguntou?',
+      audio: '', last: '',
+    },
+    tag: 'fluxo-sem-resposta',
+  },
+  ready_to_close: {
+    who: 'clientes qualificados ou em negociação, perto de comprar',
+    first: 'Propõe o próximo passo concreto (confirmar, marcar, encomendar), com uma pergunta de sim ou não.',
+    fallback: {
+      name: 'Fechar negócios',
+      first: 'Olá {{nome}}, do nosso lado está tudo pronto. Quer avançar? Posso tratar já do próximo passo.',
+      audio: '', last: '',
+    },
+    tag: 'fluxo-fechar',
+  },
+  cooling: {
+    who: 'clientes que deixaram de responder há poucos dias (entre 2 e 30)',
+    first: 'Retoma a conversa onde ficou, sem pressão, com uma pergunta fácil de responder.',
+    fallback: {
+      name: 'Retomar conversas',
+      first: 'Olá {{nome}}, ficou alguma dúvida sobre o que falámos? Estou por aqui para ajudar.',
+      audio: '', last: '',
+    },
+    tag: 'fluxo-retomar',
+  },
+  never_contacted: {
+    who: 'leads que entraram mas ainda não receberam nenhuma mensagem da empresa',
+    first: 'Primeiro contacto: agradece o interesse, apresenta o negócio numa frase e pergunta o que procura.',
+    fallback: {
+      name: 'Primeiro contacto',
+      first: 'Olá {{nome}}, obrigado pelo seu interesse! Em que posso ajudar?',
+      audio: '', last: '',
+    },
+    tag: 'fluxo-primeiro-contacto',
+  },
+};
+
+/** Leads de um grupo da fila (mesma classificação que o painel mostra) */
+async function groupLeads(userId: string, group: FlowGroup) {
+  if (group === 'stale') return staleLeads(userId);
+  const now = Date.now();
+  const ids = (await leadActivity(userId))
+    .filter((row) => classify(row, now)?.bucket === group)
+    .slice(0, 1000)
+    .map((row) => row.id);
+  return ids.length ? staleLeads(userId, ids) : [];
+}
+
 export interface ReactivationDraft {
   name: string;
   summary: string;
   business_name: string;
-  trigger_type: 'inactivity';
+  group: FlowGroup;
+  trigger_type: 'inactivity' | 'tag';
   trigger_label: string;
   settings: Record<string, any>;
   steps: { id: string; type: string; label: string; config: Record<string, any> }[];
@@ -469,7 +539,7 @@ export function parseReactivationCopy(raw: string): ReactivationCopy | null {
 }
 
 /** Leads parados há mais de 30 dias (as mesmas regras do gatilho de inatividade) e por onde se chega a cada um */
-async function staleLeads(userId: string) {
+async function staleLeads(userId: string, ids?: string[]) {
   const res = await query(
     `SELECT l.id, l.status, l.phone, last_conv.channel_type, last_in.content AS last_in
        FROM leads l
@@ -487,9 +557,9 @@ async function staleLeads(userId: string) {
       WHERE l.user_id = $1
         AND LOWER(COALESCE(l.status, '')) <> ALL($2::text[])
         AND NOT (COALESCE(l.tags, ARRAY[]::text[]) && $3::text[])
-        AND GREATEST(l.last_contact_at, last_conv.last_message_at, l.created_at) < NOW() - INTERVAL '30 days'
+        AND ${ids ? 'l.id = ANY($4::uuid[])' : `GREATEST(l.last_contact_at, last_conv.last_message_at, l.created_at) < NOW() - INTERVAL '30 days'`}
       LIMIT 1000`,
-    [userId, CLOSED, NO_CONTACT_TAGS],
+    ids ? [userId, CLOSED, NO_CONTACT_TAGS, ids] : [userId, CLOSED, NO_CONTACT_TAGS],
   );
   return res.rows as { id: string; status: string | null; phone: string | null; channel_type: string | null; last_in: string | null }[];
 }
@@ -517,8 +587,10 @@ async function businessContext(userId: string) {
 }
 
 /** Rascunho de um fluxo de reativação feito à medida do negócio e do que os clientes perguntaram */
-export async function reactivationDraft(userId: string): Promise<ReactivationDraft> {
-  const leads = await staleLeads(userId);
+export async function reactivationDraft(userId: string, groupInput: unknown = 'stale'): Promise<ReactivationDraft> {
+  const group: FlowGroup = FLOW_GROUPS.includes(groupInput as FlowGroup) ? groupInput as FlowGroup : 'stale';
+  const brief = GROUP_BRIEF[group];
+  const leads = await groupLeads(userId, group);
   const hasWhatsapp = await query(
     `SELECT 1 FROM channels WHERE user_id = $1 AND type = 'whatsapp' AND status IN ('active', 'connected') LIMIT 1`,
     [userId],
@@ -535,7 +607,11 @@ export async function reactivationDraft(userId: string): Promise<ReactivationDra
   }
 
   const { instructions, businessName } = await businessContext(userId);
-  let copy: ReactivationCopy = { ...FALLBACK_COPY, business_name: businessName };
+  let copy: ReactivationCopy = {
+    ...FALLBACK_COPY,
+    ...(group === 'stale' ? {} : { name: brief.fallback.name, first: brief.fallback.first }),
+    business_name: businessName,
+  };
   let ai = false;
 
   const providers = await providersFor(userId);
@@ -554,10 +630,10 @@ export async function reactivationDraft(userId: string): Promise<ReactivationDra
     const messages: AIMessage[] = [
       {
         role: 'system',
-        content: `És um especialista em remarketing por WhatsApp e redes sociais. Escreves uma sequência curta para reativar clientes que deixaram de falar com a empresa há mais de 30 dias.
+        content: `És um especialista em vendas por WhatsApp e redes sociais. Escreves uma sequência curta para ${brief.who}.
 
 A sequência tem 3 toques:
-1. "first": primeira mensagem escrita. Retoma o assunto mais comum dos clientes (do que eles perguntaram), com uma pergunta fácil de responder.
+1. "first": primeira mensagem escrita. ${brief.first}
 2. "audio": texto de uma nota de voz curta (2 a 3 frases faladas, tom humano e caloroso), 2 dias depois. Deve dar uma razão concreta para responder.
 3. "last": última mensagem, 3 dias depois. Dá saída ao cliente sem pressão ("fico por aqui"), deixando a porta aberta.
 
@@ -576,7 +652,7 @@ Responde só com JSON:
         content: `Instruções do assistente do negócio:
 ${instructions || '(sem instruções)'}
 ${businessName ? '\nNome do negócio: ' + businessName + '\n' : ''}
-Leads parados: ${leads.length} (etapas: ${stages || 'sem dados'})
+Clientes neste grupo (${brief.who}): ${leads.length} (etapas: ${stages || 'sem dados'})
 
 Últimas mensagens que estes clientes enviaram:
 ${samples.join('\n') || '(sem mensagens)'}`,
@@ -615,8 +691,10 @@ ${samples.join('\n') || '(sem mensagens)'}`,
     name: copy.name,
     summary: copy.summary,
     business_name: copy.business_name,
-    trigger_type: 'inactivity',
-    trigger_label: 'Inatividade +30 dias',
+    group,
+    // Parados: entram sozinhos pela inatividade; os outros grupos são uma sequência para quem lá está agora
+    trigger_type: group === 'stale' ? 'inactivity' : 'tag',
+    trigger_label: group === 'stale' ? 'Inatividade +30 dias' : brief.tag,
     settings: {
       personalize: true,
       stop_on_reply: true,
@@ -631,6 +709,6 @@ ${samples.join('\n') || '(sem mensagens)'}`,
     ai,
     reach,
     lead_ids: leads.map((l) => l.id),
-    replaces: await activeReactivationFlow(userId),
+    replaces: group === 'stale' ? await activeReactivationFlow(userId) : null,
   };
 }

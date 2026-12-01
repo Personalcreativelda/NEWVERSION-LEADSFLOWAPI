@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { AppModal } from '../base/AppModal';
 import { AppButton } from '../base/AppButton';
+import { ChoiceList } from '../base/ChoiceList';
 import { api } from '../../../lib/api';
 import { formatNumber } from '../../utils/format';
 import { cn } from '../ui/utils';
@@ -28,6 +29,16 @@ interface Draft {
 
 const TEXT_FIELD: Partial<Record<ActionType, string>> = { message: 'message', dynamic_audio: 'text' };
 
+/** Para quem é o fluxo (os grupos do Assistente de vendas IA) */
+export type FlowGroup = 'stale' | 'waiting_reply' | 'ready_to_close' | 'cooling' | 'never_contacted';
+export const FLOW_GROUPS: { value: FlowGroup; label: string; title: string }[] = [
+  { value: 'waiting_reply', label: 'Aguardam resposta', title: 'Responder a quem espera' },
+  { value: 'ready_to_close', label: 'Prontos a fechar', title: 'Fechar negócios' },
+  { value: 'cooling', label: 'A arrefecer', title: 'Retomar conversas' },
+  { value: 'never_contacted', label: 'Por contactar', title: 'Primeiro contacto' },
+  { value: 'stale', label: 'Parados há mais de 30 dias', title: 'Reativar leads parados' },
+];
+
 function stepTitle(step: DraftStep, index: number, steps: DraftStep[]) {
   if (step.type === 'dynamic_audio') return 'Nota de voz';
   if (step.type === 'message') {
@@ -42,20 +53,27 @@ function stepTitle(step: DraftStep, index: number, steps: DraftStep[]) {
   return stepSummary(step.type, step.config) || String(index + 1);
 }
 
-export function AIReactivationModal({ open, onOpenChange, onCreated }: {
+export function AIReactivationModal({ open, onOpenChange, onCreated, group: initialGroup = 'stale', counts }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Depois de criar: active=false (rascunho) leva o utilizador ao editor */
   onCreated: (active: boolean) => void;
+  /** Grupo de partida (sem counts vai direto a esse grupo) */
+  group?: FlowGroup;
+  /** Com counts: primeiro escolhe-se o grupo (quantos leads tem cada um) */
+  counts?: Partial<Record<FlowGroup, number>>;
 }) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState<'active' | 'draft' | null>(null);
+  const [group, setGroup] = useState<FlowGroup>(initialGroup);
+  // Com contagens, o primeiro passo é escolher o grupo
+  const [picking, setPicking] = useState(!!counts);
 
-  const generate = useCallback(async () => {
+  const generate = useCallback(async (g: FlowGroup) => {
     setLoading(true);
     try {
-      setDraft(await api.aiRemarketing.reactivationFlow());
+      setDraft(await api.aiRemarketing.reactivationFlow(g));
     } catch (err: any) {
       toast.error(err?.message || 'Não foi possível preparar o fluxo');
       onOpenChange(false);
@@ -65,8 +83,13 @@ export function AIReactivationModal({ open, onOpenChange, onCreated }: {
   }, [onOpenChange]);
 
   useEffect(() => {
-    if (open) { setDraft(null); generate(); }
-  }, [open, generate]);
+    if (!open) return;
+    setDraft(null);
+    setGroup(initialGroup);
+    if (counts) setPicking(true);
+    else { setPicking(false); void generate(initialGroup); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   const editText = (id: string, value: string) => setDraft((d) => d && {
     ...d,
@@ -116,9 +139,14 @@ export function AIReactivationModal({ open, onOpenChange, onCreated }: {
     <AppModal
       open={open}
       onOpenChange={(v) => { if (!saving) onOpenChange(v); }}
-      title="Reativar leads parados"
+      title={FLOW_GROUPS.find((g) => g.value === group)?.title || 'Criar fluxo com IA'}
       size="lg"
-      footer={(
+      footer={picking ? (
+        <>
+          <AppButton variant="outline" onClick={() => onOpenChange(false)}>Cancelar</AppButton>
+          <AppButton onClick={() => { setPicking(false); void generate(group); }} disabled={!(counts?.[group])}>Continuar</AppButton>
+        </>
+      ) : (
         <>
           <AppButton variant="outline" onClick={() => save('draft')} disabled={!draft || loading || !!saving}>
             {saving === 'draft' ? 'A guardar…' : 'Guardar rascunho'}
@@ -129,7 +157,18 @@ export function AIReactivationModal({ open, onOpenChange, onCreated }: {
         </>
       )}
     >
-      {loading || !draft ? (
+      {picking ? (
+        <ChoiceList
+          value={group}
+          onChange={setGroup}
+          options={FLOW_GROUPS.map((g) => ({
+            value: g.value,
+            label: g.label,
+            meta: formatNumber(counts?.[g.value] ?? 0),
+            disabled: !(counts?.[g.value]),
+          }))}
+        />
+      ) : loading || !draft ? (
         <div className="space-y-4" aria-busy="true">
           <p className="text-sm text-muted-foreground">A preparar o fluxo a partir das suas conversas…</p>
           {Array.from({ length: 4 }).map((_, i) => (
@@ -204,7 +243,7 @@ export function AIReactivationModal({ open, onOpenChange, onCreated }: {
             Se o cliente responder, o fluxo para, o lead passa a Qualificado e a equipa é avisada.
           </p>
 
-          <AppButton variant="ghost" size="sm" onClick={generate} disabled={!!saving}>Gerar outra versão</AppButton>
+          <AppButton variant="ghost" size="sm" onClick={() => void generate(group)} disabled={!!saving}>Gerar outra versão</AppButton>
         </div>
       )}
     </AppModal>
