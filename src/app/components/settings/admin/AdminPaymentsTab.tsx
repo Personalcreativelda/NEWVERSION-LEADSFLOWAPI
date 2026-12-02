@@ -28,11 +28,18 @@ interface MethodCfg {
   ussd: string;
   logoUrl: string;
 }
+/** Pagamentos online: ligar/desligar sem mexer no código */
+interface Gateways {
+  stripe: { enabled: boolean };
+  paypal: { enabled: boolean; links: Record<string, string> };
+  googlePlay: { enabled: boolean };
+}
 interface Config {
   methods: MethodCfg[];
   planPrices: Record<string, { monthly?: number | null; annual?: number | null }>;
   smsEnabled: boolean;
   smsSecret: string | null;
+  gateways: Gateways;
 }
 interface PaymentRow {
   id: string;
@@ -144,7 +151,15 @@ export const AdminPaymentsTab: React.FC = () => {
       return { ...c, planPrices: { ...c.planPrices, [planId]: { ...c.planPrices[planId], [cycle]: Number.isFinite(n as number) ? n : null } } };
     });
 
+  const updateGateways = (patch: (g: Gateways) => Gateways) =>
+    setConfig((c) => c && { ...c, gateways: patch(c.gateways) });
+
   const save = async (next: Config = config!) => {
+    const badLink = Object.values(next.gateways?.paypal?.links || {}).find((l) => l && !/^https:\/\/(www\.)?paypal\.(com|me)\//i.test(l));
+    if (badLink) {
+      toast.error('Os links do PayPal têm de começar por https://www.paypal.com/');
+      return false;
+    }
     const missing = next.methods.find((m) => m.enabled && !m.merchantCode);
     if (missing) {
       toast.error(`Falta o código do comerciante ${missing.label}`);
@@ -332,9 +347,79 @@ export const AdminPaymentsTab: React.FC = () => {
 
       {config && (
         <>
-          {/* ── Métodos ──────────────────────────────────────────────────── */}
+          {/* ── Pagamentos online ─────────────────────────────────────────── */}
           <section>
-            <h3 className={sectionTitle}>Métodos</h3>
+            <h3 className={sectionTitle}>Pagamentos online</h3>
+            <div className="divide-y divide-border rounded-xl border border-border bg-card">
+              <label className="flex cursor-pointer items-center justify-between gap-3 p-4">
+                <span className="min-w-0">
+                  <span className="block font-medium text-foreground">Cartão e Google Pay</span>
+                  <span className="block text-xs text-muted-foreground">{config.gateways.stripe.enabled ? 'Ativo' : 'Desativado'}</span>
+                </span>
+                <Switch
+                  checked={config.gateways.stripe.enabled}
+                  onCheckedChange={(v) => updateGateways((g) => ({ ...g, stripe: { enabled: v } }))}
+                />
+              </label>
+              <div className="space-y-4 p-4">
+                <label className="flex cursor-pointer items-center justify-between gap-3">
+                  <span className="min-w-0">
+                    <span className="block font-medium text-foreground">PayPal</span>
+                    <span className="block text-xs text-muted-foreground">{config.gateways.paypal.enabled ? 'Ativo' : 'Desativado'}</span>
+                  </span>
+                  <Switch
+                    checked={config.gateways.paypal.enabled}
+                    onCheckedChange={(v) => updateGateways((g) => ({ ...g, paypal: { ...g.paypal, enabled: v } }))}
+                  />
+                </label>
+                {config.gateways.paypal.enabled && (
+                  <div className="space-y-3">
+                    {plans.map((pl) => (
+                      <div key={pl.id} className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        {(['monthly', 'annual'] as const).map((cycle) => {
+                          const key = `${pl.id}-${cycle}`;
+                          return (
+                            <FormField key={key} label={`${pl.name} · ${cycle === 'monthly' ? 'mensal' : 'anual'}`} htmlFor={`pp-${key}`}>
+                              <Input
+                                id={`pp-${key}`}
+                                inputMode="url"
+                                placeholder="https://www.paypal.com/ncp/payment/…"
+                                value={config.gateways.paypal.links[key] || ''}
+                                onChange={(e) => {
+                                  const value = e.target.value.trim();
+                                  updateGateways((g) => {
+                                    const links = { ...g.paypal.links };
+                                    if (value) links[key] = value; else delete links[key];
+                                    return { ...g, paypal: { ...g.paypal, links } };
+                                  });
+                                }}
+                              />
+                            </FormField>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <label className="flex cursor-pointer items-center justify-between gap-3 p-4">
+                <span className="min-w-0">
+                  <span className="block font-medium text-foreground">Google Play</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {config.gateways.googlePlay.enabled ? 'Ativo na app da Play Store' : 'Desativado'}
+                  </span>
+                </span>
+                <Switch
+                  checked={config.gateways.googlePlay.enabled}
+                  onCheckedChange={(v) => updateGateways((g) => ({ ...g, googlePlay: { enabled: v } }))}
+                />
+              </label>
+            </div>
+          </section>
+
+          {/* ── Carteiras móveis ─────────────────────────────────────────── */}
+          <section>
+            <h3 className={sectionTitle}>Carteiras móveis</h3>
             <div className="space-y-3">
               {config.methods.map((m) => (
                 <div key={m.id} className="space-y-4 rounded-xl border border-border bg-card p-4">

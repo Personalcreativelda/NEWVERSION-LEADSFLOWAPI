@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { apiRequest, plansApi } from '../../utils/api';
 import { toast } from 'sonner';
-import { ChevronRight, Loader2 } from 'lucide-react';
+import { ChevronRight, CreditCard, Loader2 } from 'lucide-react';
 import { AppModal } from '../base/AppModal';
+import { EmptyState } from '../base/EmptyState';
 import { Button } from '../ui/button';
 import { getAppDistribution, type AppDistribution } from '../../../live-update';
 import {
@@ -19,10 +20,18 @@ import {
   type MobilePaymentRecord,
 } from '../payments/MobileMoneyCheckout';
 
+/** Pagamentos online ligados em Admin → Pagamentos */
+interface Gateways {
+  stripe: { enabled: boolean };
+  paypal: { enabled: boolean; links: Record<string, string> };
+  googlePlay: { enabled: boolean };
+}
+
 interface MobileConfig {
   methods: MobileMethodPublic[];
   prices: Record<string, { monthly: number | null; annual: number | null }>;
   latest: MobilePaymentRecord | null;
+  gateways: Gateways | null;
 }
 
 // Carteiras móveis: pedidas quando a página do plano abre (o modal fica montado) e guardadas aqui,
@@ -35,7 +44,9 @@ function loadMobileConfig(): Promise<MobileConfig | null> {
   if (!mobileRequest) {
     mobileRequest = apiRequest('/payments/mobile/config', 'GET')
       .then((res) => {
-        mobileCache = res?.success ? { methods: res.methods || [], prices: res.prices || {}, latest: res.latest || null } : null;
+        mobileCache = res?.success
+          ? { methods: res.methods || [], prices: res.prices || {}, latest: res.latest || null, gateways: res.gateways || null }
+          : null;
         // Os logótipos ficam prontos antes de o modal abrir (senão apareciam a meio da animação)
         if (mobileCache) preloadMobileLogos(mobileCache.methods.map((m) => m.logoUrl));
         return mobileCache;
@@ -46,13 +57,7 @@ function loadMobileConfig(): Promise<MobileConfig | null> {
   return mobileRequest;
 }
 
-// PayPal Payment Links - Direct checkout links
-const PAYPAL_PAYMENT_LINKS: Record<string, string> = {
-  'business-monthly': 'https://www.paypal.com/ncp/payment/MJFXSMAZY9VPS',
-  'business-annual': 'https://www.paypal.com/ncp/payment/ADJF2GY82HDCW',
-  'enterprise-monthly': 'https://www.paypal.com/ncp/payment/6XX4G2TKPCA6Y',
-  'enterprise-annual': 'https://www.paypal.com/ncp/payment/ESX4B2DFC6AZL',
-};
+// Os links do PayPal e os métodos ativos vêm de Admin → Pagamentos (gateways na configuração)
 
 interface PaymentMethodModalProps {
   isOpen: boolean;
@@ -105,9 +110,9 @@ export default function PaymentMethodModal({
       if (value === 'play') {
         // Deixa a loja pronta antes do toque no plano (os erros aparecem ao comprar)
         void initGooglePlayBilling().catch(() => {});
-      } else {
-        void loadMobileConfig().then((cfg) => { if (alive) setMobile(cfg); });
       }
+      // Também na Play Store: diz se a compra pela Google Play está ligada
+      void loadMobileConfig().then((cfg) => { if (alive) setMobile(cfg); });
     });
     return () => { alive = false; };
   }, [isOpen]);
@@ -144,6 +149,10 @@ export default function PaymentMethodModal({
     if (!isOpen || distribution !== 'play' || !planId) return;
     const plan = planId;
     onClose();
+    if (mobile?.gateways?.googlePlay?.enabled === false) {
+      toast.error('Os pagamentos na app estão indisponíveis de momento.');
+      return;
+    }
     playPurchaseRef.current = true;
     void purchaseGooglePlay(plan, billingPeriod)
       .then((result) => {
@@ -164,6 +173,12 @@ export default function PaymentMethodModal({
     (mobile?.latest?.status === 'pending' && mobile.latest.plan_id === planId ? mobile.latest : null);
   const rejectedReason =
     mobile?.latest?.status === 'rejected' && mobile.latest.plan_id === planId ? mobile.latest.rejected_reason : null;
+
+  // Métodos online ligados em Admin → Pagamentos (sem configuração carregada: como antes, Stripe ligado)
+  const gateways = mobile?.gateways;
+  const stripeOn = gateways ? gateways.stripe.enabled : true;
+  const paypalLink = planId ? gateways?.paypal?.links?.[`${planId}-${billingPeriod}`] : undefined;
+  const paypalOn = !!gateways?.paypal?.enabled && !!paypalLink;
 
   const handleStripePayment = async () => {
     if (!planId) return;
@@ -194,8 +209,7 @@ export default function PaymentMethodModal({
     if (!planId) return;
 
     setSelectedMethod('paypal');
-    const paymentLinkKey = `${planId}-${billingPeriod}`;
-    const paymentLink = PAYPAL_PAYMENT_LINKS[paymentLinkKey];
+    const paymentLink = paypalLink;
 
     if (!paymentLink) {
       toast.error('Link de pagamento PayPal não configurado para este plano.');
@@ -210,7 +224,7 @@ export default function PaymentMethodModal({
   };
 
   const methods = [
-    { id: 'stripe' as const, label: 'Cartão', hint: 'Crédito ou débito, via Stripe', onClick: handleStripePayment, logo: (
+    { id: 'stripe' as const, label: 'Cartão ou Google Pay', hint: 'Crédito, débito ou Google Pay', enabled: stripeOn, onClick: handleStripePayment, logo: (
           <svg
             className="w-11 h-11 shrink-0"
             viewBox="0 -11 70 70"
@@ -234,7 +248,7 @@ export default function PaymentMethodModal({
             />
           </svg>
       ) },
-    { id: 'paypal' as const, label: 'PayPal', hint: 'Conta PayPal', onClick: handlePayPalPayment, logo: (
+    { id: 'paypal' as const, label: 'PayPal', hint: 'Conta PayPal', enabled: paypalOn, onClick: handlePayPalPayment, logo: (
           <svg
             className="w-11 h-11 shrink-0"
             viewBox="0 -140 780 780"
@@ -249,7 +263,7 @@ export default function PaymentMethodModal({
             <path d="m540.04 169.85c-8.398-5.774-19.356-8.668-32.879-8.668h-52.02c-4.364 0-6.765 2.073-7.197 6.214l-21.266 133.48c-0.221 1.312 0.106 2.511 0.981 3.601 0.865 1.092 1.962 1.635 3.271 1.635h26.826c2.617 0 4.361-1.416 5.235-4.252l5.89-37.949c0.216-1.744 0.98-3.162 2.29-4.254 1.309-1.09 2.943-1.803 4.908-2.13 1.962-0.324 3.812-0.487 5.562-0.487 1.743 0 3.814 0.11 6.214 0.327 2.399 0.218 3.931 0.324 4.58 0.324 18.76 0 33.479-5.285 44.168-15.866 10.688-10.577 16.031-25.244 16.031-44.004 2e-3 -12.867-4.199-22.191-12.594-27.974zm-33.534 53.82c-4.799 3.271-11.997 4.906-21.592 4.906l-10.47 0.328 5.562-35.007c0.432-2.397 1.849-3.597 4.252-3.597h5.887c4.798 0 8.614 0.218 11.454 0.653 2.831 0.44 5.562 1.799 8.179 4.089 2.618 2.291 3.926 5.618 3.926 9.98 0 9.16-2.402 15.375-7.198 18.648z" fill="#009CDE"/>
           </svg>
       ) },
-  ];
+  ].filter((m) => m.enabled);
 
   // A versão distribuída pela Play Store nunca mostra Stripe, PayPal ou carteiras externas:
   // o checkout é o da própria Google (efeito acima). Enquanto não se sabe a distribuição, nada.
@@ -316,6 +330,9 @@ export default function PaymentMethodModal({
           <MobilePaymentStatus payment={pendingMobile} />
         </div>
       )}
+      {mobileMethods.length === 0 && methods.length === 0 ? (
+        <EmptyState icon={CreditCard} title="Pagamentos indisponíveis de momento" />
+      ) : (
       <div className="divide-y divide-border rounded-xl border border-border overflow-hidden">
         {mobileMethods.map((m) => (
           <button
@@ -354,6 +371,7 @@ export default function PaymentMethodModal({
           </button>
         ))}
       </div>
+      )}
     </AppModal>
   );
 }

@@ -56,6 +56,8 @@ router.get('/config', requireAuth, async (req: AuthenticatedRequest, res, next) 
         .map(({ id, label, merchantCode, merchantName, ussd, logoUrl }) => ({ id, label, merchantCode, merchantName, ussd, logoUrl })),
       prices,
       latest: await latestUserPayment(req.user!.id),
+      // Pagamentos online ligados em Admin → Pagamentos (o checkout só mostra os ativos)
+      gateways: config.gateways,
     });
   } catch (err) {
     next(err);
@@ -103,8 +105,8 @@ router.get('/admin/config', ...admin, async (_req, res, next) => {
 
 router.put('/admin/config', ...admin, async (req, res, next) => {
   try {
-    const { methods, planPrices, smsEnabled } = req.body || {};
-    res.json({ success: true, config: await saveMobilePaymentConfig({ methods, planPrices, smsEnabled }) });
+    const { methods, planPrices, smsEnabled, gateways } = req.body || {};
+    res.json({ success: true, config: await saveMobilePaymentConfig({ methods, planPrices, smsEnabled, gateways }) });
   } catch (err) {
     next(err);
   }

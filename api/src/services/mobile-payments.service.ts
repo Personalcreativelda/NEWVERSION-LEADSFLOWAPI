@@ -36,12 +36,62 @@ export interface MobileMethodConfig {
   logoUrl: string;
 }
 
+/**
+ * Pagamentos online, ligados/desligados em Admin → Pagamentos (sem mexer no código):
+ *  - stripe: cartão (e Google Pay / Apple Pay, que o checkout do Stripe mostra quando estão ativos no Stripe)
+ *  - paypal: links de pagamento por plano e ciclo ("business-monthly" → https://www.paypal.com/ncp/payment/…)
+ *  - googlePlay: compra na versão da Play Store (só funciona na app instalada pela loja)
+ */
+export interface PaymentGateways {
+  stripe: { enabled: boolean };
+  paypal: { enabled: boolean; links: Record<string, string> };
+  googlePlay: { enabled: boolean };
+}
+
 export interface MobilePaymentConfig {
   methods: MobileMethodConfig[];
   /** Preço em MT por plano: { business: { monthly: 1500, annual: 14400 } } */
   planPrices: Record<string, { monthly?: number | null; annual?: number | null }>;
   smsEnabled: boolean;
   smsSecret: string | null;
+  gateways: PaymentGateways;
+}
+
+// Valores de antes (os links do PayPal estavam fixos no app): quem nunca guardou fica igual
+const GATEWAY_DEFAULTS: PaymentGateways = {
+  stripe: { enabled: true },
+  paypal: {
+    enabled: true,
+    links: {
+      'business-monthly': 'https://www.paypal.com/ncp/payment/MJFXSMAZY9VPS',
+      'business-annual': 'https://www.paypal.com/ncp/payment/ADJF2GY82HDCW',
+      'enterprise-monthly': 'https://www.paypal.com/ncp/payment/6XX4G2TKPCA6Y',
+      'enterprise-annual': 'https://www.paypal.com/ncp/payment/ESX4B2DFC6AZL',
+    },
+  },
+  googlePlay: { enabled: true },
+};
+
+function withGatewayDefaults(raw: any): PaymentGateways {
+  const g = raw && typeof raw === 'object' ? raw : {};
+  const links: Record<string, string> = {};
+  const rawLinks = g.paypal?.links && typeof g.paypal.links === 'object' ? g.paypal.links : GATEWAY_DEFAULTS.paypal.links;
+  for (const [key, url] of Object.entries(rawLinks)) {
+    // Só "plano-ciclo" e endereços https do PayPal (nada de outros sites no checkout)
+    if (!/^[a-z0-9_-]{1,50}-(monthly|annual)$/i.test(key) || typeof url !== 'string') continue;
+    const clean = url.trim();
+    if (/^https:\/\/(www\.)?paypal\.(com|me)\//i.test(clean) && clean.length <= 500) links[key.toLowerCase()] = clean;
+  }
+  return {
+    stripe: { enabled: typeof g.stripe?.enabled === 'boolean' ? g.stripe.enabled : GATEWAY_DEFAULTS.stripe.enabled },
+    paypal: { enabled: typeof g.paypal?.enabled === 'boolean' ? g.paypal.enabled : GATEWAY_DEFAULTS.paypal.enabled, links },
+    googlePlay: { enabled: typeof g.googlePlay?.enabled === 'boolean' ? g.googlePlay.enabled : GATEWAY_DEFAULTS.googlePlay.enabled },
+  };
+}
+
+/** Configuração dos pagamentos online (Stripe, PayPal, Google Play) */
+export async function getPaymentGateways(): Promise<PaymentGateways> {
+  return (await getMobilePaymentConfig()).gateways;
 }
 
 export const METHOD_LABELS: Record<MobileMethod, string> = { mpesa: 'M-Pesa', emola: 'e-Mola' };
@@ -64,6 +114,8 @@ export function ensureMobilePaymentsSchema(): Promise<void> {
         sms_secret TEXT,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )`);
+      // Pagamentos online (Stripe, PayPal, Google Play) ligados/desligados pelo administrador
+      await query(`ALTER TABLE mobile_payment_config ADD COLUMN IF NOT EXISTS gateways JSONB`);
       await query(`CREATE TABLE IF NOT EXISTS mobile_payments (
         id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
         user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -155,6 +207,7 @@ export async function getMobilePaymentConfig(): Promise<MobilePaymentConfig> {
     planPrices: row?.plan_prices && typeof row.plan_prices === 'object' ? row.plan_prices : {},
     smsEnabled: row?.sms_enabled === true,
     smsSecret: row?.sms_secret || null,
+    gateways: withGatewayDefaults(row?.gateways),
   };
 }
 
@@ -173,12 +226,13 @@ export async function saveMobilePaymentConfig(input: Partial<MobilePaymentConfig
   const smsEnabled = typeof input.smsEnabled === 'boolean' ? input.smsEnabled : current.smsEnabled;
   // O segredo do endereço das SMS é criado na primeira vez que se liga o reencaminhamento
   const smsSecret = current.smsSecret || (smsEnabled ? newSecret() : null);
+  const gateways = input.gateways ? withGatewayDefaults(input.gateways) : current.gateways;
 
   await query(
-    `INSERT INTO mobile_payment_config (id, methods, plan_prices, sms_enabled, sms_secret, updated_at)
-     VALUES (1, $1, $2, $3, $4, NOW())
-     ON CONFLICT (id) DO UPDATE SET methods = $1, plan_prices = $2, sms_enabled = $3, sms_secret = $4, updated_at = NOW()`,
-    [JSON.stringify(methods), JSON.stringify(planPrices), smsEnabled, smsSecret]
+    `INSERT INTO mobile_payment_config (id, methods, plan_prices, sms_enabled, sms_secret, gateways, updated_at)
+     VALUES (1, $1, $2, $3, $4, $5, NOW())
+     ON CONFLICT (id) DO UPDATE SET methods = $1, plan_prices = $2, sms_enabled = $3, sms_secret = $4, gateways = $5, updated_at = NOW()`,
+    [JSON.stringify(methods), JSON.stringify(planPrices), smsEnabled, smsSecret, JSON.stringify(gateways)]
   );
   return getMobilePaymentConfig();
 }

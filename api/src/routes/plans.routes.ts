@@ -201,6 +201,12 @@ router.post('/stripe/checkout-session', requireAuth, async (req: AuthenticatedRe
       return res.status(400).json({ error: 'Billing cycle must be monthly or annual' });
     }
 
+    // Desligado em Admin → Pagamentos: não se criam sessões novas (as subscrições existentes continuam)
+    const { getPaymentGateways } = await import('../services/mobile-payments.service');
+    if (!(await getPaymentGateways()).stripe.enabled) {
+      return res.status(403).json({ error: 'O pagamento com cartão está desativado de momento.' });
+    }
+
     const plan = await plansService.getPlanById(planId);
     if (!plan) {
       return res.status(404).json({ error: 'Plan not found' });
