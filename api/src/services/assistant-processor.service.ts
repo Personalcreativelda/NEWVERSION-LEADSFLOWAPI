@@ -1,5 +1,6 @@
 // Processador de mensagens dos assistentes de IA
 // Intercepta mensagens recebidas e responde automaticamente usando IA
+import { fetchMedia } from '../utils/safe-fetch';
 import { flowNoteForAssistant } from './flow-context.service';
 import { canSetDealValue, formatDealValue, mentionsPrice, parseDealValue } from './deal-value.service';
 import { GUARDRAIL_RULES, INJECTION_NOTE, checkReply, detectInjection, fenceCustomerMessage, safeRefusal } from './guardrails.service';
@@ -47,7 +48,9 @@ const DEFAULT_ESCALATION_PATTERNS: RegExp[] = [
  * Qualquer outra mensagem dele é reencaminhada ao cliente (modo ponte) — por isso
  * só palavras inequívocas contam como comando, e resolver exige o código.
  */
-const RESOLVE_COMMAND_RE = /^(?:#?(\d{4})\s+)?(resolvido|resolvida|resolver|encerrado|encerrar|finalizado|finalizar)\W*#?(\d{4})?\W*$/;
+/** Canais em que o número do remetente é dado pelo fornecedor (podem identificar o responsável) */
+const RESPONSIBLE_CHANNELS = new Set(['whatsapp', 'whatsapp_cloud']);
+const RESOLVE_COMMAND_RE =/^(?:#?(\d{4})\s+)?(resolvido|resolvida|resolver|encerrado|encerrar|finalizado|finalizar)\W*#?(\d{4})?\W*$/;
 const LIST_COMMAND_RE = /^(pendentes|escalacoes|escaladas)\W*$/;
 /** Mensagem do responsável dirigida a uma conversa específica: "#4821 texto" */
 const TARGETED_RELAY_RE = /^#(\d{4})\s+([\s\S]+)$/;
@@ -2013,6 +2016,10 @@ export class AssistantProcessorService {
      */
     private async handleResponsibleCommand(ctx: IncomingMessageContext): Promise<boolean> {
         if (!ctx.contactPhone || !ctx.conversationId) return false;
+        // Só canais em que o número do remetente vem do fornecedor (WhatsApp/SMS). No widget do site o
+        // "telefone" é o id escolhido pelo visitante e no email é o remetente: qualquer pessoa podia
+        // passar por responsável, ver a lista de clientes escalados e escrever-lhes pelo número da empresa.
+        if (!RESPONSIBLE_CHANNELS.has(String(ctx.channelType || ''))) return false;
         const raw = (ctx.messageContent || '').trim();
         const msg = normalizeForMatch(raw);
         // Mídia sem legenda chega como nota entre colchetes (ex: "[Imagem]")
@@ -2565,7 +2572,7 @@ export class AssistantProcessorService {
             contentType = meta.split(';')[0] || contentType;
             buffer = Buffer.from(fileUrl.substring(commaIdx + 1), 'base64');
         } else {
-            const res = await fetch(fileUrl);
+            const res = await fetchMedia(fileUrl);
             if (!res.ok) throw new Error(`Falha ao baixar arquivo: HTTP ${res.status}`);
             contentType = res.headers.get('content-type')?.split(';')[0] || contentType;
             buffer = Buffer.from(await res.arrayBuffer());

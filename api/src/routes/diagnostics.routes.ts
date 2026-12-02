@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { requireAuth, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { diagnosticAlertService } from '../services/diagnostic-alert.service';
 import { sessionCleanupService } from '../services/session-cleanup.service';
+import { headerValue, safeEqual } from '../utils/shared-secret';
 
 const router = Router();
 
@@ -13,11 +14,11 @@ const router = Router();
  */
 router.get('/', async (req: Request, res: Response) => {
   // Allow either admin Bearer token OR a pre-shared secret query param
-  const secretParam = req.query.secret as string | undefined;
+  // Cabeçalho x-diagnostic-secret (preferido: não fica nos registos) ou ?secret= (monitores antigos)
+  const secretParam = headerValue(req.headers['x-diagnostic-secret']) || (req.query.secret as string | undefined);
   const configuredSecret = process.env.DIAGNOSTIC_SECRET;
 
-  const hasValidSecret =
-    configuredSecret && secretParam && secretParam === configuredSecret;
+  const hasValidSecret = safeEqual(secretParam, configuredSecret);
 
   if (!hasValidSecret) {
     // Fall back to Bearer auth — reuse requireAuth inline

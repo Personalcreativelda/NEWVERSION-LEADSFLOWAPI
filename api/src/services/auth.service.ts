@@ -5,6 +5,7 @@ import * as speakeasy from 'speakeasy';
 import { query } from '../database/connection';
 import { config } from '../config/env';
 import { emailService } from './email.service';
+import { safeEqual } from '../utils/shared-secret';
 
 const REFRESH_TOKEN_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days
 const PASSWORD_RESET_TTL = 60 * 60 * 1000; // 1 hour
@@ -94,6 +95,39 @@ const buildSessionResponse = (user: DbUser, session: { accessToken: string; refr
   },
 });
 
+const safeHashEqual = (a: string, b: string) => safeEqual(a, b);
+
+/** O token (iat em segundos) foi emitido depois da última troca de palavra-passe? */
+export function isIssuedAfterPasswordChange(iat: number | undefined, changedAt: Date | string | null | undefined): boolean {
+  if (!changedAt) return true;
+  const changed = new Date(changedAt).getTime();
+  if (!Number.isFinite(changed)) return true;
+  return typeof iat === 'number' && iat >= Math.floor(changed / 1000);
+}
+
+/** Tentativas falhadas de códigos de 6 dígitos (2FA) por conta: no máximo 5 em 15 minutos */
+const CODE_FAILURE_LIMIT = 5;
+const CODE_FAILURE_WINDOW_MS = 15 * 60_000;
+const codeFailures = new Map<string, number[]>();
+function recentFailures(key: string): number[] {
+  const now = Date.now();
+  const list = (codeFailures.get(key) || []).filter((t) => now - t < CODE_FAILURE_WINDOW_MS);
+  if (list.length) codeFailures.set(key, list); else codeFailures.delete(key);
+  return list;
+}
+function recordFailure(key: string) {
+  const list = recentFailures(key);
+  list.push(Date.now());
+  codeFailures.set(key, list);
+  if (codeFailures.size > 50_000) codeFailures.clear();
+}
+
+/** Máximo de tentativas por código de recuperação/confirmação (depois o código deixa de valer) */
+const MAX_CODE_ATTEMPTS = 5;
+/** Máximo de pedidos de código de recuperação por conta e por hora */
+const MAX_RESET_REQUESTS_PER_HOUR = 5;
+const resetRequests = new Map<string, number[]>();
+
 export class AuthService {
   private generateAccessToken(user: DbUser) {
     return jwt.sign(
@@ -133,8 +167,8 @@ export class AuthService {
   private async upsertSystemUser(options: { email: string; password: string; name?: string; role?: string }) {
     const passwordHash = await bcrypt.hash(options.password, 12);
     const result = await query(
-      `INSERT INTO users (email, password_hash, name, role, email_verified, is_active)
-       VALUES ($1, $2, $3, $4, true, true)
+      `INSERT INTO users (email, password_hash, name, role, email_verified, email_proven, is_active)
+       VALUES ($1, $2, $3, $4, true, true, true)
        ON CONFLICT (email) DO UPDATE SET
          password_hash = EXCLUDED.password_hash,
          name = COALESCE(EXCLUDED.name, users.name),
@@ -222,15 +256,23 @@ export class AuthService {
   }
 
   async login(email: string, password: string) {
+    // Limite de falhas por conta: 10 em 15 minutos
+    const failureKey = `login:${String(email || '').toLowerCase().trim()}`;
+    if (recentFailures(failureKey).length >= 10) {
+      throw new Error('Demasiadas tentativas. Aguarde 15 minutos e tente de novo.');
+    }
     const user = await this.getUserByEmail(email);
     if (!user || !user.is_active) {
+      recordFailure(failureKey);
       throw new Error('Invalid credentials');
     }
 
     const match = await bcrypt.compare(password, user.password_hash);
     if (!match) {
+      recordFailure(failureKey);
       throw new Error('Invalid credentials');
     }
+    codeFailures.delete(failureKey);
 
     // Check if email confirmation is required and not yet verified
     const requiresConfirmation = process.env.REQUIRE_EMAIL_CONFIRMATION === 'true';
@@ -275,16 +317,24 @@ export class AuthService {
       throw new Error('2FA não está ativado.');
     }
 
+    // Limite de tentativas por conta (antes não havia: dava para tentar códigos sem parar)
+    const failureKey = `2fa:${user.id}`;
+    if (recentFailures(failureKey).length >= CODE_FAILURE_LIMIT) {
+      throw new Error('Demasiadas tentativas. Aguarde 15 minutos e tente de novo.');
+    }
+
     const verified = speakeasy.totp.verify({
       secret: user.two_factor_secret as string,
       encoding: 'base32',
-      token: code.replace(/\s/g, ''),
+      token: String(code || '').replace(/\s/g, ''),
       window: 2,
     });
 
     if (!verified) {
+      recordFailure(failureKey);
       throw new Error('Código 2FA inválido. Verifique seu aplicativo autenticador.');
     }
+    codeFailures.delete(failureKey);
 
     const session = await this.createSession(user);
     return buildSessionResponse(user, session);
@@ -303,8 +353,8 @@ export class AuthService {
       const passwordHash = await bcrypt.hash(randomPassword, 12);
 
       const result = await query(
-        `INSERT INTO users (email, password_hash, name, avatar_url, email_verified, is_active, plan_limits)
-         VALUES ($1, $2, $3, $4, true, true,
+        `INSERT INTO users (email, password_hash, name, avatar_url, email_verified, email_proven, is_active, plan_limits)
+         VALUES ($1, $2, $3, $4, true, true, true,
            COALESCE(
              (SELECT limits FROM plans WHERE id = 'free' AND is_active = true LIMIT 1),
              '{"leads": 100, "messages": 100, "massMessages": 200}'::jsonb
@@ -317,6 +367,20 @@ export class AuthService {
       user = result.rows[0] as DbUser;
       console.log(`[Auth] Created new user via ${data.provider} OAuth:`, email);
     } else {
+      // Conta criada com este email sem nunca o provar (registo sem confirmação): quem entra pelo Google
+      // prova o email, por isso a palavra-passe e as sessões antigas deixam de valer. Antes, alguém podia
+      // registar o email da vítima antes dela, esperar que entrasse com Google e usar a sua palavra-passe.
+      if (!user.is_active) throw new Error('Conta desativada.');
+      if ((user as any).email_proven === false) {
+        const randomPassword = crypto.randomBytes(32).toString('hex');
+        await query(
+          `UPDATE users SET password_hash = $1, email_proven = true, email_verified = true, updated_at = NOW() WHERE id = $2`,
+          [await bcrypt.hash(randomPassword, 12), user.id]
+        );
+        await this.passwordChanged(user.id);
+        console.warn(`[Auth] Conta ${user.id} com email não provado: palavra-passe anulada ao entrar com ${data.provider}`);
+        user = await this.getUserById(user.id) as DbUser;
+      }
       // Update avatar and name if provided
       if (data.name || data.avatar_url) {
         await query(
@@ -334,6 +398,16 @@ export class AuthService {
         user = await this.getUserById(user.id) as DbUser;
       }
       console.log(`[Auth] Existing user logged in via ${data.provider} OAuth:`, email);
+
+      // 2FA ativo: o login com Google também pede o código (antes saltava-o)
+      if (user.two_factor_enabled) {
+        const tempToken = jwt.sign(
+          { user_id: user.id, purpose: 'two_factor_login' },
+          config.jwtSecret,
+          { expiresIn: '5m' }
+        );
+        return { requires_2fa: true as const, temp_token: tempToken };
+      }
     }
 
     const session = await this.createSession(user);
@@ -372,6 +446,22 @@ export class AuthService {
   async updatePassword(userId: string, newPassword: string) {
     const passwordHash = await bcrypt.hash(newPassword, 12);
     await query('UPDATE users SET password_hash = $1 WHERE id = $2', [passwordHash, userId]);
+    await this.passwordChanged(userId);
+  }
+
+  /**
+   * Depois de trocar a palavra-passe: as sessões (refresh) acabam e os tokens de acesso emitidos antes
+   * deixam de valer (validateToken compara com password_changed_at). Antes quem já tinha uma sessão
+   * continuava dentro depois de a vítima mudar a palavra-passe. Com issueSession devolve uma sessão nova
+   * para quem fez a troca continuar dentro.
+   */
+  async passwordChanged(userId: string, issueSession = false) {
+    await query('UPDATE users SET password_changed_at = NOW(), updated_at = NOW() WHERE id = $1', [userId]);
+    await query('DELETE FROM sessions WHERE user_id = $1', [userId]);
+    if (!issueSession) return null;
+    const user = await this.getUserById(userId);
+    if (!user || !user.is_active) return null;
+    return buildSessionResponse(user, await this.createSession(user)).session;
   }
 
   async logout(refreshToken?: string) {
@@ -392,11 +482,13 @@ export class AuthService {
 
   async validateToken(token: string) {
     try {
-      const payload = jwt.verify(token, config.jwtSecret) as { userId: string };
+      const payload = jwt.verify(token, config.jwtSecret) as { userId: string; iat?: number };
       const user = await this.getUserById(payload.userId);
       if (!user || !user.is_active) {
         return null;
       }
+      // Token emitido antes da última troca de palavra-passe já não vale
+      if (!isIssuedAfterPasswordChange(payload.iat, (user as any).password_changed_at)) return null;
       return sanitizeUser(user);
     } catch {
       return null;
@@ -411,12 +503,23 @@ export class AuthService {
       return;
     }
 
+    // No máximo 5 códigos por hora por conta (cada código aceita 5 tentativas): adivinhar deixa de ser viável
+    const now = Date.now();
+    const recent = (resetRequests.get(user.id) || []).filter((t) => now - t < 60 * 60_000);
+    if (recent.length >= MAX_RESET_REQUESTS_PER_HOUR) {
+      console.warn(`[AuthService] Demasiados pedidos de recuperação para ${user.id}`);
+      return;
+    }
+    recent.push(now);
+    resetRequests.set(user.id, recent);
+    if (resetRequests.size > 50_000) resetRequests.clear();
+
     // Generate 6-digit token for easier user input
-    const token = crypto.randomInt(100000, 999999).toString();
+    const token = crypto.randomInt(100000, 1000000).toString();
     const tokenHash = hashToken(token);
     const expiresAt = new Date(Date.now() + PASSWORD_RESET_TTL).toISOString();
 
-    const value = JSON.stringify({ token_hash: tokenHash, expires_at: expiresAt });
+    const value = JSON.stringify({ token_hash: tokenHash, expires_at: expiresAt, attempts: 0 });
     await query(
       `INSERT INTO settings (user_id, key, value)
        VALUES ($1, $2, $3)
@@ -451,7 +554,7 @@ export class AuthService {
       throw new Error('Reset token not found');
     }
 
-    const parsed = parseSettingValue<{ token_hash: string; expires_at: string }>(settingsRow.value);
+    const parsed = parseSettingValue<{ token_hash: string; expires_at: string; attempts?: number }>(settingsRow.value);
     if (!parsed) {
       throw new Error('Reset token not found');
     }
@@ -461,13 +564,29 @@ export class AuthService {
       throw new Error('Reset token expired');
     }
 
-    if (storedHash !== hashToken(token)) {
+    if (!safeHashEqual(storedHash, hashToken(String(token || '')))) {
+      await this.countCodeFailure(user.id, 'password_reset', parsed);
       throw new Error('Invalid reset token');
     }
 
     const passwordHash = await bcrypt.hash(newPassword, 12);
-    await query('UPDATE users SET password_hash = $1 WHERE id = $2', [passwordHash, user.id]);
+    // O código chegou ao email: o email fica provado
+    await query('UPDATE users SET password_hash = $1, email_proven = true WHERE id = $2', [passwordHash, user.id]);
     await query('DELETE FROM settings WHERE user_id = $1 AND key = $2', [user.id, 'password_reset']);
+    await this.passwordChanged(user.id);
+  }
+
+  /** Conta uma tentativa errada de um código guardado em settings; à 5.ª o código é apagado */
+  private async countCodeFailure(userId: string, key: string, parsed: Record<string, any>) {
+    const attempts = (Number(parsed.attempts) || 0) + 1;
+    if (attempts >= MAX_CODE_ATTEMPTS) {
+      await query('DELETE FROM settings WHERE user_id = $1 AND key = $2', [userId, key]);
+      return;
+    }
+    await query(
+      'UPDATE settings SET value = $3, updated_at = NOW() WHERE user_id = $1 AND key = $2',
+      [userId, key, JSON.stringify({ ...parsed, attempts })],
+    );
   }
 
   async verifyEmail(email: string) {
@@ -495,7 +614,7 @@ export class AuthService {
       throw new Error('Confirmation token not found');
     }
 
-    const parsed = parseSettingValue<{ token_hash: string; expires_at: string }>(settingsRow.value);
+    const parsed = parseSettingValue<{ token_hash: string; expires_at: string; attempts?: number }>(settingsRow.value);
     if (!parsed) {
       throw new Error('Confirmation token not found');
     }
@@ -505,12 +624,13 @@ export class AuthService {
       throw new Error('Confirmation token expired');
     }
 
-    if (storedHash !== hashToken(token)) {
+    if (!safeHashEqual(storedHash, hashToken(String(token || '')))) {
+      await this.countCodeFailure(user.id, 'email_confirmation', parsed);
       throw new Error('Invalid confirmation token');
     }
 
     // Mark email as verified and clean up token
-    await query('UPDATE users SET email_verified = true WHERE id = $1', [user.id]);
+    await query('UPDATE users SET email_verified = true, email_proven = true WHERE id = $1', [user.id]);
     await query('DELETE FROM settings WHERE user_id = $1 AND key = $2', [user.id, 'email_confirmation']);
 
     // Send welcome email
@@ -617,6 +737,8 @@ export const requestPasswordReset = (email: string, _redirectTo?: string) => aut
 export const resetPasswordWithToken = (email: string, token: string, password: string) =>
   authService.completePasswordReset(email, token, password);
 export const updatePassword = (userId: string, password: string) => authService.updatePassword(userId, password);
+/** Depois de trocar a palavra-passe: acaba as sessões antigas; com issueSession devolve uma nova */
+export const passwordChanged = (userId: string, issueSession = false) => authService.passwordChanged(userId, issueSession);
 export const verifySignupOtp = (email: string, token: string) => authService.verifySignupOtp(email, token);
 export const resendSignupConfirmation = (email: string) => authService.resendConfirmation(email);
 export const setupDemoAccount = () => authService.setupDemoAccount();

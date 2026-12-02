@@ -34,6 +34,8 @@ import { ambienceSound } from '../services/ambience-sounds.service';
 import { channelHealthService } from '../services/channel-health.service';
 import { whatsappCoexistenceService } from '../services/whatsapp-coexistence.service';
 import { applyCloudStatus } from '../services/cloud-status.service';
+import { headerValue, safeEqual } from '../utils/shared-secret';
+import { evolutionInstanceOf, isEvolutionInstanceMigrated, isValidEvolutionToken, registerEvolutionWebhook, scheduleEvolutionMigration } from '../services/evolution-webhook.service';
 
 const router = Router();
 
@@ -92,6 +94,16 @@ const whatsappService = new WhatsAppService();
 // Actual pixel/GA IDs are stored in localStorage by the frontend
 router.get('/settings', requireAuth, (_req, res) => {
   res.json({ success: true, webhookSettings: {} });
+});
+
+// Rotas do n8n (integração antiga): só com o segredo partilhado N8N_WEBHOOK_SECRET no cabeçalho
+// x-n8n-secret. Sem o segredo definido ficam fechadas — antes aceitavam qualquer pedido e
+// escolhiam a conta pelo userId enviado (lia e escrevia leads/campanhas de qualquer conta).
+router.use('/n8n', (req, res, next) => {
+  const secret = process.env.N8N_WEBHOOK_SECRET || '';
+  if (!secret) return res.status(404).json({ error: 'Not found' });
+  if (!safeEqual(headerValue(req.headers['x-n8n-secret']), secret)) return res.status(401).json({ error: 'Unauthorized' });
+  next();
 });
 
 // ✅ Webhook para N8N cadastrar novos leads
@@ -325,21 +337,10 @@ router.get('/evolution/messages', async (_req, res) => {
 });
 
 // ✅ ADMIN: Configurar webhook em TODAS as instâncias existentes
-// Uso: POST /api/webhooks/evolution/setup-all?admin_key=PRIMEIROS_20_CHARS_DO_JWT_SECRET
-router.post('/evolution/setup-all', async (req, res) => {
+// Uso: POST /api/webhooks/evolution/setup-all com a sessão de um administrador.
+// (Antes a chave era o início do JWT_SECRET, enviada no endereço e escrita nos logs.)
+router.post('/evolution/setup-all', requireAuth, requireAdmin, async (req, res) => {
   try {
-    // Verificar chave admin (use os primeiros 20 chars do JWT_SECRET como chave admin)
-    const adminKey = req.query.admin_key || req.headers['x-admin-key'];
-    const expectedKey = process.env.JWT_SECRET?.substring(0, 20);
-
-    if (!adminKey || adminKey !== expectedKey) {
-      return res.status(401).json({
-        error: 'Unauthorized',
-        message: 'Provide admin_key query parameter or x-admin-key header',
-        hint: 'Use the first 20 characters of your JWT_SECRET'
-      });
-    }
-
     console.log('[Evolution Webhook Setup] 🔧 Starting webhook setup for ALL instances...');
 
     const webhookUrl = process.env.WEBHOOK_URL || process.env.API_URL || process.env.SERVICE_URL_API;
@@ -350,7 +351,6 @@ router.post('/evolution/setup-all', async (req, res) => {
       });
     }
 
-    const fullWebhookUrl = `${webhookUrl.replace(/\/$/, '')}/api/webhooks/evolution/messages`;
     const evolutionUrl = process.env.EVOLUTION_API_URL;
     const apiKey = process.env.EVOLUTION_API_KEY;
 
@@ -394,63 +394,20 @@ router.post('/evolution/setup-all', async (req, res) => {
         continue;
       }
 
-      console.log('[Evolution Webhook Setup] Configuring webhook for:', instanceName);
-
-      try {
-        const webhookConfig = {
-          webhook: {
-            enabled: true,
-            url: fullWebhookUrl,
-            webhookByEvents: false,
-            webhookBase64: true,
-            events: [
-              'MESSAGES_UPSERT',
-              'MESSAGES_UPDATE',
-              'MESSAGES_DELETE',
-              'SEND_MESSAGE',
-              'CONNECTION_UPDATE',
-              'QRCODE_UPDATED',
-            ],
-          },
-        };
-
-        const configResponse = await fetch(`${evolutionUrl}/webhook/set/${instanceName}`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'apikey': apiKey,
-          },
-          body: JSON.stringify(webhookConfig),
-        });
-
-        const configResult = await configResponse.json();
-
-        results.push({
-          instanceName,
-          success: configResponse.ok,
-          response: configResult
-        });
-
-        console.log(`[Evolution Webhook Setup] ${instanceName}: ${configResponse.ok ? '✅ OK' : '❌ FAILED'}`);
-      } catch (e: any) {
-        results.push({
-          instanceName,
-          success: false,
-          error: e.message
-        });
-        console.error(`[Evolution Webhook Setup] ${instanceName}: ❌ ERROR:`, e.message);
-      }
+      // Endereço com token próprio desta instância (evolution-webhook.service.ts)
+      const success = await registerEvolutionWebhook(instanceName);
+      results.push({ instanceName, success });
+      console.log(`[Evolution Webhook Setup] ${instanceName}: ${success ? "OK" : "FALHOU"}`);
     }
 
     const successful = results.filter(r => r.success).length;
     const failed = results.filter(r => !r.success).length;
 
-    console.log(`[Evolution Webhook Setup] ✅ Complete: ${successful} success, ${failed} failed`);
+    console.log(`[Evolution Webhook Setup] Complete: ${successful} success, ${failed} failed`);
 
     res.json({
       success: true,
       message: `Webhook configurado em ${successful} instâncias`,
-      webhookUrl: fullWebhookUrl,
       summary: {
         total: results.length,
         successful,
@@ -511,7 +468,16 @@ async function cachedProfilePicture(instance: string, jid: string): Promise<stri
   return url;
 }
 
-router.post('/evolution/messages', (req, res) => {
+// Webhook da Evolution: o endereço de cada instância leva um token (evolution-webhook.service.ts).
+// Sem token só é aceite para instâncias ainda não migradas (e a migração é pedida logo a seguir).
+router.post(['/evolution/messages', '/evolution/messages/:token'], async (req, res) => {
+  const instance = evolutionInstanceOf(req.body);
+  if (req.params.token) {
+    if (!isValidEvolutionToken(instance, req.params.token)) return res.status(401).json({ error: 'Unauthorized' });
+  } else {
+    if (!instance || await isEvolutionInstanceMigrated(instance)) return res.status(401).json({ error: 'Unauthorized' });
+    scheduleEvolutionMigration(instance);
+  }
   res.json({ success: true, queued: true });
   const key = evolutionChainKey(req.body);
   const prev = evolutionChains.get(key) || Promise.resolve();
@@ -566,9 +532,10 @@ async function handleEvolutionMessage(req: any, res: any): Promise<void> {
         const rawStatus = String(update?.update?.status ?? update?.status ?? '').toUpperCase();
         const fromMe = (update?.key?.fromMe ?? update?.fromMe) === true;
         const internalStatus = statusMap[rawStatus];
-        if (!msgId || !fromMe || !internalStatus) continue;
+        if (!msgId || !fromMe || !internalStatus || !instance) continue;
 
-        // Só sobe de estado (uma confirmação atrasada de "entregue" não apaga um "lido")
+        // Só sobe de estado (uma confirmação atrasada de "entregue" não apaga um "lido").
+        // Só mensagens das contas que têm um canal com esta instância (o webhook está autenticado por instância).
         const msgUpdateResult = await query(
           `UPDATE messages
               SET status = $1,
@@ -576,10 +543,13 @@ async function handleEvolutionMessage(req: any, res: any): Promise<void> {
                   read_at = CASE WHEN $1::text = 'read' THEN COALESCE(read_at, NOW()) ELSE read_at END,
                   updated_at = NOW()
             WHERE external_id = $2
+              AND user_id IN (
+                SELECT ch.user_id FROM channels ch
+                 WHERE ch.type = 'whatsapp' AND (ch.credentials->>'instance_id' = $3 OR ch.credentials->>'instance_name' = $3))
               AND (CASE status WHEN 'read' THEN 3 WHEN 'delivered' THEN 2 WHEN 'sent' THEN 1 ELSE 0 END)
                 < (CASE $1::text WHEN 'read' THEN 3 WHEN 'delivered' THEN 2 WHEN 'sent' THEN 1 ELSE 0 END)
           RETURNING id, conversation_id, campaign_id, user_id`,
-          [internalStatus, msgId]
+          [internalStatus, msgId, String(instance)]
         ).catch(() => null);
 
         for (const row of msgUpdateResult?.rows || []) {
@@ -1947,26 +1917,11 @@ router.post('/telegram/:botToken?', async (req, res) => {
       }
     }
 
-    // 2. Só para webhooks antigos sem token no URL: procurar por conversa existente.
-    //    (O chat ID de uma pessoa é igual em todos os bots: com token no URL que não bate,
-    //    isto podia entregar a mensagem ao bot de outro cliente.)
-    if ((!channelResult || channelResult.rows.length === 0) && !botTokenParam) {
-      channelResult = await query(
-        `SELECT DISTINCT c.* FROM channels c
-         INNER JOIN conversations conv ON conv.channel_id = c.id
-         WHERE c.type = 'telegram'
-         AND c.status IN ('active', 'connected')
-         AND conv.remote_jid = $1`,
-        [chatId]
-      );
-      if (channelResult.rows.length > 0) {
-        console.log('[Telegram Webhook] Canal encontrado por conversa existente:', channelResult.rows[0].id);
-      }
-    }
+    // Sem token no endereço não há canal: antes procurava-se por uma conversa com o mesmo chat ID,
+    // o que deixava qualquer pessoa enviar mensagens em nome de um cliente (o chat ID não é secreto).
+    // Os bots antigos voltam a ser registados com o token ao arrancar (telegram-webhook.service.ts).
 
-    // Sem "canal qualquer" de recurso: com vários clientes, a mensagem iria parar à conta errada
-
-    if (channelResult.rows.length === 0) {
+    if (!channelResult || channelResult.rows.length === 0) {
       console.warn('[Telegram Webhook] Nenhum canal Telegram ativo encontrado');
       return res.status(404).json({ error: 'No active Telegram channel found' });
     }
@@ -3970,6 +3925,7 @@ router.post('/website/:channelId', async (req, res) => {
       name:         visitorName  || undefined,
       webVisitorId: visitorId ? `web_${visitorId}` : undefined,
       source:       'website',
+      unverified:   true, // email do formulário não prova identidade: não liga a leads existentes
     });
 
     const leadId = lead.id;
@@ -4280,6 +4236,7 @@ router.post('/website/:channelId/identify', async (req, res) => {
       name:         name  || undefined,
       webVisitorId: webVisitorId2,
       source:       'website',
+      unverified:   true, // email/telefone do formulário não provam identidade: não liga a leads existentes
     });
 
     // findOrCreateLead already handles update+link — just return the lead id
@@ -4889,8 +4846,8 @@ router.post('/n8n/campaign-message', async (req, res) => {
              (COALESCE((stats->>'sent')::int, 0) + 1)::text::jsonb
            ),
            updated_at = NOW()
-           WHERE id = $1`,
-          [campaignId]
+           WHERE id = $1 AND user_id = $2`,
+          [campaignId, userId]
         );
       } catch (e) {
         console.warn('[N8N Campaign] Erro ao atualizar stats da campanha:', e);
@@ -5107,8 +5064,8 @@ router.post('/n8n/campaign-messages-batch', async (req, res) => {
              (COALESCE((stats->>'sent')::int, 0) + $1)::text::jsonb
            ),
            updated_at = NOW()
-           WHERE id = $2`,
-          [successCount, campaignId]
+           WHERE id = $2 AND user_id = $3`,
+          [successCount, campaignId, userId]
         );
       } catch (e) {
         console.warn('[N8N Campaign Batch] Erro ao atualizar stats:', e);
@@ -5144,476 +5101,8 @@ router.post('/n8n/campaign-messages-batch', async (req, res) => {
   }
 });
 
-// ✅ Webhook para Telegram Bot
-router.post('/telegram/messages', async (req, res) => {
-  try {
-    console.log('[Telegram Webhook] Received message:', JSON.stringify(req.body).substring(0, 200));
-    
-    const update = req.body;
-    
-    // Verificar se é uma mensagem de texto
-    if (!update.message || !update.message.text) {
-      console.log('[Telegram Webhook] Skipping non-text message');
-      return res.json({ ok: true });
-    }
-
-    const message = update.message;
-    const chatId = message.chat?.id;
-    const userId = message.from?.id;
-    const firstName = message.from?.first_name || 'User';
-    const lastName = message.from?.last_name || '';
-    const contactName = `${firstName} ${lastName}`.trim();
-    const messageText = message.text;
-
-    if (!chatId || !userId) {
-      console.warn('[Telegram Webhook] Missing chatId or userId');
-      return res.json({ ok: true });
-    }
-
-    // Buscar canal Telegram ativo do usuário (precisamos de informação do usuário da app)
-    // Para isso, você precisará passar o userId da aplicação via metadata ou token
-    const internalUserId = req.body.internal_user_id || req.headers['x-internal-user-id'];
-    
-    if (!internalUserId) {
-      console.warn('[Telegram Webhook] Missing internal_user_id');
-      return res.json({ ok: true });
-    }
-
-    // Buscar canal Telegram
-    const channelResult = await query(
-      `SELECT * FROM channels WHERE type = 'telegram' AND user_id = $1`,
-      [internalUserId]
-    );
-
-    if (channelResult.rows.length === 0) {
-      console.warn('[Telegram Webhook] No Telegram channel found for user:', internalUserId);
-      return res.json({ ok: true });
-    }
-
-    const channel = channelResult.rows[0];
-
-    // Buscar ou criar lead
-    let leadResult = await query(
-      `SELECT * FROM leads WHERE user_id = $1 AND (name = $2 OR source = 'telegram')
-       LIMIT 1`,
-      [internalUserId, contactName]
-    );
-
-    let leadId: string;
-    if (leadResult.rows.length === 0) {
-      // Criar novo lead
-      const newLeadResult = await query(
-        `INSERT INTO leads (user_id, name, source, status)
-         VALUES ($1, $2, 'telegram', 'novo')
-         RETURNING *`,
-        [internalUserId, contactName]
-      );
-      leadId = newLeadResult.rows[0].id;
-
-      // Registrar captura
-      await leadTrackingService.recordLeadCapture(
-        internalUserId,
-        leadId,
-        channel.id,
-        'telegram',
-        {
-          contact_name: contactName,
-          chat_id: chatId,
-          initial_message: messageText.substring(0, 100)
-        }
-      ).catch(err => console.error('[Telegram] Error recording capture:', err));
-    } else {
-      leadId = leadResult.rows[0].id;
-    }
-
-    // Buscar ou criar conversa
-    const remoteJid = `${chatId}@telegram`;
-    const convResult = await conversationsService.findOrCreate(
-      internalUserId,
-      channel.id,
-      remoteJid,
-      leadId,
-      {
-        contact_name: contactName,
-        chat_id: chatId,
-        platform: 'telegram'
-      }
-    );
-
-    // Salvar mensagem
-    await query(
-      `INSERT INTO messages (
-        user_id, conversation_id, lead_id, direction, channel,
-        content, status, external_id, metadata
-      )
-       VALUES ($1, $2, $3, 'in', 'telegram', $4, 'delivered', $5, $6)
-       RETURNING *`,
-      [
-        internalUserId,
-        convResult.id,
-        leadId,
-        messageText,
-        `${chatId}_${message.message_id}`,
-        JSON.stringify({
-          chat_id: chatId,
-          user_id: userId,
-          message_id: message.message_id,
-          timestamp: message.date,
-          platform: 'telegram'
-        })
-      ]
-    );
-
-    // Registrar interação
-    await leadTrackingService.recordInteraction(
-      internalUserId,
-      leadId,
-      'message_received',
-      {
-        conversationId: convResult.id,
-        channelId: channel.id,
-        direction: 'in',
-        content: messageText.substring(0, 200),
-        details: {
-          platform: 'telegram',
-          chat_id: chatId,
-          message_id: message.message_id
-        }
-      }
-    ).catch(err => console.error('[Telegram] Error recording interaction:', err));
-
-    // Atualizar conversa
-    await query(
-      `UPDATE conversations SET last_message_at = NOW(), updated_at = NOW() WHERE id = $1`,
-      [convResult.id]
-    );
-
-    console.log('[Telegram Webhook] ✅ Message processed successfully');
-    res.json({ ok: true });
-  } catch (error: any) {
-    console.error('[Telegram Webhook] Error:', error);
-    res.json({ ok: true }); // Return ok to prevent retry
-  }
-});
-
-// ✅ Webhook para Instagram Direct Messages
-router.post('/instagram/messages', async (req, res) => {
-  try {
-    console.log('[Instagram Webhook] Received message:', JSON.stringify(req.body).substring(0, 200));
-
-    const update = req.body;
-    const internalUserId = update.internal_user_id || req.headers['x-internal-user-id'];
-
-    if (!internalUserId) {
-      console.warn('[Instagram Webhook] Missing internal_user_id');
-      return res.json({ ok: true });
-    }
-
-    // Buscar canal Instagram
-    const channelResult = await query(
-      `SELECT * FROM channels WHERE type = 'instagram' AND user_id = $1`,
-      [internalUserId]
-    );
-
-    if (channelResult.rows.length === 0) {
-      console.warn('[Instagram Webhook] No Instagram channel found');
-      return res.json({ ok: true });
-    }
-
-    const channel = channelResult.rows[0];
-
-    // Extrair dados da mensagem (formato pode variar)
-    const senderId = update.sender?.id || update.from_id;
-    const senderName = update.sender?.name || update.from_name || 'Instagram User';
-    const messageText = update.message?.text || update.text || '';
-    const messageId = update.message?.id || update.id;
-
-    if (!senderId || !messageText) {
-      console.log('[Instagram Webhook] Skipping non-text message');
-      return res.json({ ok: true });
-    }
-
-    // Buscar ou criar lead
-    let leadResult = await query(
-      `SELECT * FROM leads WHERE user_id = $1 AND (name ILIKE $2 OR source = 'instagram')
-       LIMIT 1`,
-      [internalUserId, `%${senderName}%`]
-    );
-
-    let leadId: string;
-
-    if (leadResult.rows.length === 0) {
-      const newLeadResult = await query(
-        `INSERT INTO leads (user_id, name, source, status)
-         VALUES ($1, $2, 'instagram', 'novo')
-         RETURNING *`,
-        [internalUserId, senderName]
-      );
-      leadId = newLeadResult.rows[0].id;
-
-      // Registrar captura
-      await leadTrackingService.recordLeadCapture(
-        internalUserId,
-        leadId,
-        channel.id,
-        'instagram',
-        {
-          contact_name: senderName,
-          sender_id: senderId,
-          initial_message: messageText.substring(0, 100)
-        }
-      ).catch(err => console.error('[Instagram] Error recording capture:', err));
-    } else {
-      leadId = leadResult.rows[0].id;
-    }
-
-    // Buscar ou criar conversa
-    const remoteJid = `${senderId}@instagram`;
-    const convResult = await conversationsService.findOrCreate(
-      internalUserId,
-      channel.id,
-      remoteJid,
-      leadId,
-      {
-        contact_name: senderName,
-        sender_id: senderId,
-        platform: 'instagram'
-      }
-    );
-
-    // Salvar mensagem
-    await query(
-      `INSERT INTO messages (
-        user_id, conversation_id, lead_id, direction, channel,
-        content, status, external_id, metadata
-      )
-       VALUES ($1, $2, $3, 'in', 'instagram', $4, 'delivered', $5, $6)
-       RETURNING *`,
-      [
-        internalUserId,
-        convResult.id,
-        leadId,
-        messageText,
-        messageId,
-        JSON.stringify({
-          sender_id: senderId,
-          message_id: messageId,
-          platform: 'instagram',
-          received_at: new Date().toISOString()
-        })
-      ]
-    );
-
-    // Registrar interação
-    await leadTrackingService.recordInteraction(
-      internalUserId,
-      leadId,
-      'message_received',
-      {
-        conversationId: convResult.id,
-        channelId: channel.id,
-        direction: 'in',
-        content: messageText.substring(0, 200),
-        details: {
-          platform: 'instagram',
-          sender_id: senderId
-        }
-      }
-    ).catch(err => console.error('[Instagram] Error recording interaction:', err));
-
-    // Atualizar conversa
-    await query(
-      `UPDATE conversations SET last_message_at = NOW(), updated_at = NOW() WHERE id = $1`,
-      [convResult.id]
-    );
-
-    console.log('[Instagram Webhook] ✅ Message processed successfully');
-    res.json({ ok: true });
-  } catch (error: any) {
-    console.error('[Instagram Webhook] Error:', error);
-    res.json({ ok: true });
-  }
-});
-
-// ✅ Webhook para WhatsApp Cloud API
-router.post('/whatsapp-cloud/messages', async (req, res) => {
-  try {
-    console.log('[WhatsApp Cloud Webhook] Received message');
-
-    const update = req.body.entry?.[0]?.changes?.[0]?.value;
-    
-    if (!update?.messages || update.messages.length === 0) {
-      console.log('[WhatsApp Cloud] No messages in webhook');
-      return res.json({ received: true });
-    }
-
-    const message = update.messages[0];
-    const contactInfo = update.contacts?.[0];
-    const internalUserId = req.body.internal_user_id || req.headers['x-internal-user-id'];
-
-    if (!internalUserId) {
-      console.warn('[WhatsApp Cloud] Missing internal_user_id');
-      return res.json({ received: true });
-    }
-
-    // Buscar canal WhatsApp Cloud
-    const channelResult = await query(
-      `SELECT * FROM channels WHERE type = 'whatsapp_cloud' AND user_id = $1`,
-      [internalUserId]
-    );
-
-    if (channelResult.rows.length === 0) {
-      console.warn('[WhatsApp Cloud] No channel found');
-      return res.json({ received: true });
-    }
-
-    const channel = channelResult.rows[0];
-
-    const senderPhone = message.from;
-    const contactName = contactInfo?.profile?.name || senderPhone;
-    const messageText = message.text?.body || message.image?.caption || message.document?.caption || '[Mídia]';
-
-    // Normalizar o phone
-    let phone = normalizePhoneNumber(senderPhone);
-    
-    console.log('[WhatsApp Cloud Webhook] 🔍 Procurando lead com phone normalizado:', phone);
-    
-    // Buscar ou criar lead com busca normalizada
-    let leadResult = await query(
-      `SELECT * FROM leads 
-       WHERE user_id = $1 
-         AND (
-           REGEXP_REPLACE(phone, '[^0-9]', '', 'g') = $2
-           OR REGEXP_REPLACE(whatsapp, '[^0-9]', '', 'g') = $2
-         )`,
-      [internalUserId, phone]
-    );
-
-    // Se não encontrou, tentar busca de backup
-    if (leadResult.rows.length === 0 && phone.length >= 10) {
-      console.log('[WhatsApp Cloud Webhook] 📋 Lead não encontrado. Tentando busca de backup...');
-      const lastDigits = phone.slice(-8);
-      const backupLead = await query(
-        `SELECT * FROM leads
-         WHERE user_id = $1
-           AND (
-             REGEXP_REPLACE(phone, '[^0-9]', '', 'g') LIKE $2 || '%'
-             OR REGEXP_REPLACE(whatsapp, '[^0-9]', '', 'g') LIKE $2 || '%'
-           )
-         ORDER BY updated_at DESC
-         LIMIT 1`,
-        [internalUserId, lastDigits]
-      );
-      
-      if (backupLead.rows.length > 0) {
-        leadResult = backupLead;
-        console.log('[WhatsApp Cloud Webhook] ℹ️ Lead encontrado por busca de backup');
-      }
-    }
-
-    let leadId: string;
-    let finalPhone = phone;  // O phone que será usado daqui em diante
-
-    if (leadResult.rows.length === 0) {
-      const newLeadResult = await query(
-        `INSERT INTO leads (user_id, name, phone, whatsapp, source, status)
-         VALUES ($1, $2, $3, $3, 'whatsapp_cloud', 'novo')
-         RETURNING *`,
-        [internalUserId, contactName, phone]
-      );
-      leadId = newLeadResult.rows[0].id;
-
-      // Registrar captura
-      await leadTrackingService.recordLeadCapture(
-        internalUserId,
-        leadId,
-        channel.id,
-        'whatsapp_cloud',
-        {
-          contact_name: contactName,
-          phone: phone,
-          initial_message: messageText.substring(0, 100)
-        }
-      ).catch(err => console.error('[WhatsApp Cloud] Error recording capture:', err));
-    } else {
-      // Lead encontrado - USAR O PHONE DO LEAD!
-      const currentLead = leadResult.rows[0];
-      leadId = currentLead.id;
-      finalPhone = normalizePhoneNumber(currentLead.phone) || phone;
-      
-      console.log('[WhatsApp Cloud Webhook] ℹ️ Lead existente encontrado:', leadId);
-      console.log('[WhatsApp Cloud Webhook]   - Phone do lead no banco:', currentLead.phone);
-      console.log('[WhatsApp Cloud Webhook]   - Phone normalizado para usar:', finalPhone);
-    }
-
-    // Buscar ou criar conversa
-    const remoteJid = `${senderPhone}@s.whatsapp.net`;
-    const convResult = await conversationsService.findOrCreate(
-      internalUserId,
-      channel.id,
-      remoteJid,
-      leadId,
-      {
-        contact_name: contactName,
-        phone: senderPhone,
-        platform: 'whatsapp_cloud'
-      }
-    );
-
-    // Salvar mensagem
-    await query(
-      `INSERT INTO messages (
-        user_id, conversation_id, lead_id, direction, channel,
-        content, status, external_id, metadata
-      )
-       VALUES ($1, $2, $3, 'in', 'whatsapp_cloud', $4, 'delivered', $5, $6)
-       RETURNING *`,
-      [
-        internalUserId,
-        convResult.id,
-        leadId,
-        messageText,
-        message.id,
-        JSON.stringify({
-          phone: senderPhone,
-          message_type: message.type,
-          timestamp: message.timestamp,
-          platform: 'whatsapp_cloud'
-        })
-      ]
-    );
-
-    // Registrar interação
-    await leadTrackingService.recordInteraction(
-      internalUserId,
-      leadId,
-      'message_received',
-      {
-        conversationId: convResult.id,
-        channelId: channel.id,
-        direction: 'in',
-        content: messageText.substring(0, 200),
-        details: {
-          platform: 'whatsapp_cloud',
-          phone: senderPhone,
-          message_type: message.type
-        }
-      }
-    ).catch(err => console.error('[WhatsApp Cloud] Error recording interaction:', err));
-
-    // Atualizar conversa
-    await query(
-      `UPDATE conversations SET last_message_at = NOW(), updated_at = NOW() WHERE id = $1`,
-      [convResult.id]
-    );
-
-    console.log('[WhatsApp Cloud] ✅ Message processed successfully');
-    res.json({ received: true });
-  } catch (error: any) {
-    console.error('[WhatsApp Cloud Webhook] Error:', error);
-    res.json({ received: true });
-  }
-});
+// Os injetores internos antigos (/telegram/messages, /instagram/messages, /whatsapp-cloud/messages)
+// foram retirados: aceitavam mensagens de qualquer pessoa para a conta indicada em internal_user_id.
 
 // ============================================
 // TWILIO SMS WEBHOOK
@@ -5630,6 +5119,23 @@ router.post('/whatsapp-cloud/messages', async (req, res) => {
  * - NumMedia: Número de arquivos de mídia (MMS)
  * - MediaUrl0, MediaUrl1, etc: URLs de mídia
  */
+/** Pedido assinado pela Twilio com o authToken do canal (endereço completo, como configurado na Twilio) */
+async function validTwilioRequest(req: any, credentials: any): Promise<boolean> {
+  let creds = credentials;
+  if (typeof creds === 'string') { try { creds = JSON.parse(creds); } catch { creds = {}; } }
+  const signature = headerValue(req.headers['x-twilio-signature']);
+  if (!signature || !creds?.authToken) return false;
+  const base = (process.env.WEBHOOK_URL || process.env.API_URL || process.env.SERVICE_URL_API || '').replace(/\/$/, '');
+  if (!base) return false;
+  try {
+    const { TwilioSMSService } = await import('../services/twilio-sms.service');
+    const service = new TwilioSMSService({ accountSid: creds.accountSid, authToken: creds.authToken, phoneNumber: creds.phoneNumber });
+    return service.validateWebhookSignature(signature, `${base}${req.originalUrl}`, req.body);
+  } catch {
+    return false;
+  }
+}
+
 router.post('/twilio/sms', async (req, res) => {
   try {
     console.log('[Twilio SMS Webhook] ========== RECEIVED ==========');
@@ -5683,33 +5189,11 @@ router.post('/twilio/sms', async (req, res) => {
 
     console.log('[Twilio SMS] Found channel:', channel.id, 'for user:', userId);
 
-    // 2. Validar assinatura do webhook (segurança)
-    const twilioSignature = req.headers['x-twilio-signature'];
-    if (twilioSignature && channel.credentials?.authToken) {
-      const { TwilioSMSService } = await import('../services/twilio-sms.service');
-      try {
-        const twilioService = new TwilioSMSService({
-          accountSid: channel.credentials.accountSid,
-          authToken: channel.credentials.authToken,
-          phoneNumber: channel.credentials.phoneNumber
-        });
-        
-        const url = `${process.env.WEBHOOK_URL || process.env.API_URL || 'https://yourdomain.com'}/api/webhooks/twilio/sms`;
-        const isValid = twilioService.validateWebhookSignature(
-          twilioSignature as string,
-          url,
-          req.body
-        );
-        
-        if (!isValid) {
-          console.error('[Twilio SMS] Invalid webhook signature');
-          return res.status(403).send('Invalid signature');
-        }
-        console.log('[Twilio SMS] ✅ Webhook signature validated');
-      } catch (err) {
-        console.warn('[Twilio SMS] Error validating signature:', err);
-        // Continuar mesmo com erro na validação (para não bloquear mensagens)
-      }
+    // 2. Assinatura obrigatória. Antes só se verificava quando o cabeçalho vinha no pedido, e um erro
+    //    na verificação deixava passar: qualquer pessoa injetava SMS omitindo o cabeçalho.
+    if (!(await validTwilioRequest(req, channel.credentials))) {
+      console.error('[Twilio SMS] Assinatura em falta ou inválida');
+      return res.status(403).send('Invalid signature');
     }
 
     // 3. Buscar ou criar lead
@@ -5913,19 +5397,33 @@ router.post('/twilio/status', async (req, res) => {
       return res.status(400).send('Missing MessageSid');
     }
 
+    // Só a mensagem de um canal Twilio, com a assinatura desse canal
+    // (antes: qualquer mensagem de qualquer conta com aquele external_id, sem assinatura)
+    const target = await query(
+      `SELECT m.id, ch.credentials
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         JOIN channels ch ON ch.id = c.channel_id
+        WHERE m.external_id = $1 AND ch.type = 'twilio_sms'
+        LIMIT 1`,
+      [MessageSid]
+    );
+    if (!target.rows.length) return res.status(200).send('OK');
+    if (!(await validTwilioRequest(req, target.rows[0].credentials))) return res.status(403).send('Invalid signature');
+
     // Atualizar status da mensagem no banco
     const updateResult = await query(
-      `UPDATE messages 
-       SET status = $1, 
+      `UPDATE messages
+       SET status = $1,
            metadata = jsonb_set(
              COALESCE(metadata, '{}'::jsonb),
              '{twilioStatus}',
              to_jsonb($2::text)
            ),
            updated_at = NOW()
-       WHERE external_id = $3
+       WHERE id = $3
        RETURNING *`,
-      [MessageStatus || 'unknown', MessageStatus, MessageSid]
+      [MessageStatus || 'unknown', MessageStatus, target.rows[0].id]
     );
 
     if (updateResult.rows.length > 0) {

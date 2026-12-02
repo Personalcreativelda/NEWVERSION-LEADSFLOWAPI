@@ -131,6 +131,29 @@ async function resolveWorkspace(userId: string) {
     return null;
 }
 
+/**
+ * Conversa a que este utilizador tem acesso: própria, do dono de uma equipa de que é membro ativo,
+ * ou de um espaço de trabalho seu / de que é membro (mesma regra da caixa de entrada).
+ * Antes as rotas de notas, atividade, atribuições e estado aceitavam o id de qualquer conversa.
+ */
+async function accessibleConversation(userId: string, conversationId: string) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(conversationId || ''))) return null;
+    const result = await query(
+        `SELECT c.id, c.status, c.priority, c.workspace_id, c.assignee_id, c.user_id
+           FROM conversations c
+          WHERE c.id = $1 AND (
+                c.user_id = $2
+             OR c.user_id IN (SELECT w.owner_id FROM team_members tm JOIN workspaces w ON w.id = tm.workspace_id
+                               WHERE tm.user_id = $2 AND tm.status = 'active' AND tm.is_active = true)
+             OR c.workspace_id IN (SELECT tm.workspace_id FROM team_members tm
+                                    WHERE tm.user_id = $2 AND tm.status = 'active' AND tm.is_active = true)
+             OR c.workspace_id IN (SELECT id FROM workspaces WHERE owner_id = $2))
+          LIMIT 1`,
+        [conversationId, userId]
+    );
+    return result.rows[0] || null;
+}
+
 // ─── WORKSPACE INFO ───────────────────────────────────────────────────────────
 
 // GET /api/team/workspace
@@ -441,15 +464,9 @@ router.post('/conversations/:conversationId/assign', async (req, res, next) => {
         const ws = await resolveWorkspace(actorId);
         if (!ws) return res.status(404).json({ error: 'Workspace não encontrado' });
 
-        const convResult = await query(
-            'SELECT id, workspace_id, assignee_id FROM conversations WHERE id = $1',
-            [conversationId]
-        );
-        const conv = convResult.rows[0];
+        // Antes: com workspace_id vazio a verificação era saltada (qualquer conta reatribuía a conversa)
+        const conv = await accessibleConversation(actorId, conversationId);
         if (!conv) return res.status(404).json({ error: 'Conversa não encontrada' });
-        if (conv.workspace_id && conv.workspace_id !== ws.workspaceId) {
-            return res.status(403).json({ error: 'Acesso negado a esta conversa' });
-        }
 
         const previousAssigneeId = conv.assignee_id;
 
@@ -500,12 +517,8 @@ router.patch('/conversations/:conversationId/status', async (req, res, next) => 
             return res.status(400).json({ error: `status inválido: ${status}` });
         }
 
-        const convResult = await query(
-            'SELECT id, status, priority FROM conversations WHERE id = $1',
-            [conversationId]
-        );
-        if (!convResult.rows[0]) return res.status(404).json({ error: 'Conversa não encontrada' });
-        const prev = convResult.rows[0];
+        const prev = await accessibleConversation(actorId, conversationId);
+        if (!prev) return res.status(404).json({ error: 'Conversa não encontrada' });
 
         await query(
             `UPDATE conversations
@@ -530,6 +543,7 @@ router.patch('/conversations/:conversationId/status', async (req, res, next) => 
 router.get('/conversations/:conversationId/assignments', async (req, res, next) => {
     try {
         const { conversationId } = req.params;
+        if (!(await accessibleConversation(req.user!.id, conversationId))) return res.status(404).json({ error: 'Conversa não encontrada' });
         const result = await query(
             `SELECT ca.*,
                ua.name  AS assignee_name,  ua.email AS assignee_email,
@@ -550,6 +564,7 @@ router.get('/conversations/:conversationId/assignments', async (req, res, next) 
 router.get('/conversations/:conversationId/notes', async (req, res, next) => {
     try {
         const { conversationId } = req.params;
+        if (!(await accessibleConversation(req.user!.id, conversationId))) return res.status(404).json({ error: 'Conversa não encontrada' });
         const result = await query(
             `SELECT n.*, u.name AS author_name, u.email AS author_email, u.avatar_url AS author_avatar
              FROM conversation_internal_notes n
@@ -568,6 +583,7 @@ router.post('/conversations/:conversationId/notes', async (req, res, next) => {
         const { conversationId } = req.params;
         const { content } = req.body;
         if (!content?.trim()) return res.status(400).json({ error: 'content é obrigatório' });
+        if (!(await accessibleConversation(authorId, conversationId))) return res.status(404).json({ error: 'Conversa não encontrada' });
 
         const result = await query(
             `INSERT INTO conversation_internal_notes (conversation_id, author_id, content)
@@ -606,6 +622,7 @@ router.delete('/conversations/:conversationId/notes/:noteId', async (req, res, n
 router.get('/conversations/:conversationId/activity', async (req, res, next) => {
     try {
         const { conversationId } = req.params;
+        if (!(await accessibleConversation(req.user!.id, conversationId))) return res.status(404).json({ error: 'Conversa não encontrada' });
         const result = await query(
             `SELECT al.*, u.name AS actor_name, u.email AS actor_email, u.avatar_url AS actor_avatar
              FROM conversation_activity_logs al

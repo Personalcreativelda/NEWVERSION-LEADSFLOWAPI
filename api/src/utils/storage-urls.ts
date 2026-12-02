@@ -107,5 +107,9 @@ export function publicFileUrl(url: string): string {
 
 /** true se o URL é um ficheiro do nosso armazenamento (MinIO) */
 export function isStorageUrl(url: string): boolean {
-  return storagePrefixes().some((prefix) => url.startsWith(prefix));
+  // Sem segmentos ".." (normais ou codificados): o fetch normaliza-os e o pedido saía do bucket
+  if (typeof url !== 'string' || /(^|\/|%2f)(\.\.|%2e%2e|%2e\.|\.%2e)(\/|%2f|\?|#|$)/i.test(url)) return false;
+  let href: string;
+  try { href = new URL(url).href; } catch { return false; }
+  return storagePrefixes().some((prefix) => url.startsWith(prefix) && href.startsWith(prefix));
 }

@@ -29,6 +29,13 @@ export interface LeadLookupInput {
   name?: string;
   avatarUrl?: string;
   source?: string;
+
+  /**
+   * Email/telefone declarados pela própria pessoa, sem prova (formulário do widget do site).
+   * Só se procura pelo id do visitante: com o email/telefone de um cliente existente, um visitante
+   * anónimo ficava ligado a esse lead e escrevia-lhe dados. Ficam guardados só no lead do visitante.
+   */
+  unverified?: boolean;
 }
 
 interface LeadRow {
@@ -197,8 +204,11 @@ export async function findOrCreateLead(input: LeadLookupInput): Promise<LeadRow>
   const { userId, name, email, phone, facebookId, instagramId, telegramId,
           whatsappLid, webVisitorId, avatarUrl, source } = input;
 
-  // 1. Search across all channels
-  const existing = await findExistingLead(userId, input);
+  // 1. Search across all channels (dados não verificados: só pelo id do visitante)
+  const existing = await findExistingLead(
+    userId,
+    input.unverified ? { userId, webVisitorId } : input,
+  );
 
   if (existing) {
     // Link new channel identifiers to the found lead (non-destructive update)

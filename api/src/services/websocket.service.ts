@@ -1,7 +1,6 @@
 // INBOX: WebSocket service para comunicação em tempo real
 import { Server as HttpServer } from 'http';
 import { Server, Socket } from 'socket.io';
-import jwt from 'jsonwebtoken';
 import { rewriteStorageUrls } from '../utils/storage-urls';
 interface AuthenticatedSocket extends Socket {
     userId?: string;
@@ -51,15 +50,17 @@ export class WebSocketService {
                 return next(new Error('Authentication error: No token provided'));
             }
 
-            try {
-                const decoded = jwt.verify(token, process.env.JWT_SECRET!) as any;
-                socket.userId = decoded.userId || decoded.id;
-                console.log(`[WebSocket] Token validado para usuário: ${socket.userId}`);
+            // Mesma verificação das rotas: assinatura, conta ativa e token emitido depois da última troca
+            // de palavra-passe (antes só a assinatura; um token de 2FA dava a sala "user:undefined")
+            void import('./auth.service').then(async ({ AuthService }) => {
+                const user = await new AuthService().validateToken(String(token));
+                if (!user?.id) {
+                    console.log('[WebSocket] Conexão rejeitada: token inválido');
+                    return next(new Error('Authentication error: Invalid token'));
+                }
+                socket.userId = user.id;
                 next();
-            } catch (error) {
-                console.log('[WebSocket] Conexão rejeitada: token inválido');
-                return next(new Error('Authentication error: Invalid token'));
-            }
+            }).catch(() => next(new Error('Authentication error: Invalid token')));
         });
     }
 

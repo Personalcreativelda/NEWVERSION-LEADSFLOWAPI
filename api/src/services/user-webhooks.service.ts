@@ -1,4 +1,5 @@
 import { query } from '../database/connection';
+import { safeFetch } from '../utils/safe-fetch';
 
 // Eventos disponíveis para webhook - compatível com Evolution, Chatwoot, n8n
 export const WEBHOOK_EVENTS = {
@@ -405,10 +406,13 @@ class UserWebhooksService {
         headers['X-Webhook-Secret'] = webhook.secret;
       }
 
-      const response = await fetch(webhook.url, {
+      // Só destinos públicos (o corpo da resposta fica nos registos que a conta lê)
+      const response = await safeFetch(webhook.url, {
         method: 'POST',
         headers,
         body: JSON.stringify(testPayload),
+        timeoutMs: 15_000,
+        maxBytes: 1024 * 1024,
       });
 
       const responseText = await response.text().catch(() => '');

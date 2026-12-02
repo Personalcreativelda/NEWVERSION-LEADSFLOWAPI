@@ -1,3 +1,5 @@
+import { evolutionWebhookUrl, markEvolutionMigrated } from './evolution-webhook.service';
+
 /** Mensagem citada numa resposta (formato do Evolution) */
 export interface WhatsAppQuoted {
   key: { id: string; remoteJid?: string; fromMe?: boolean };
@@ -268,8 +270,8 @@ export class WhatsAppService {
     console.log('[WhatsAppService] Creating instance with name:', data.instanceName);
 
     // Determine the webhook URL
-    const webhookUrl = data.webhookUrl || process.env.WEBHOOK_URL || process.env.API_URL || process.env.SERVICE_URL_API;
-    const fullWebhookUrl = webhookUrl ? `${webhookUrl.replace(/\/$/, '')}/api/webhooks/evolution/messages` : null;
+    // Endereço com token próprio da instância (evolution-webhook.service.ts)
+    const fullWebhookUrl = evolutionWebhookUrl(data.instanceName);
     console.log('[WhatsAppService] Webhook URL:', fullWebhookUrl);
 
     try {
@@ -301,6 +303,7 @@ export class WhatsAppService {
       });
 
       console.log('[WhatsAppService] Instance created successfully:', result);
+      if (fullWebhookUrl) await markEvolutionMigrated(data.instanceName);
       return result;
     } catch (error: any) {
       console.error('[WhatsAppService] Failed to create instance:', error);
@@ -329,8 +332,10 @@ export class WhatsAppService {
   /**
    * Configure webhook for an existing instance
    */
-  async configureWebhook(instanceName: string, webhookUrl: string) {
-    console.log('[WhatsAppService] Configuring webhook for instance:', instanceName, 'URL:', webhookUrl);
+  async configureWebhook(instanceName: string, requestedUrl: string) {
+    // Sempre o endereço com token desta instância (o webhook sem token deixa de ser aceite)
+    const webhookUrl = evolutionWebhookUrl(instanceName) || requestedUrl;
+    console.log('[WhatsAppService] Configuring webhook for instance:', instanceName);
 
     try {
       const result = await this.request(`/webhook/set/${instanceName}`, {
@@ -352,6 +357,7 @@ export class WhatsAppService {
       });
 
       console.log('[WhatsAppService] Webhook configured successfully:', result);
+      if (webhookUrl !== requestedUrl) await markEvolutionMigrated(instanceName);
       return result;
     } catch (error: any) {
       console.error('[WhatsAppService] Failed to configure webhook:', error);

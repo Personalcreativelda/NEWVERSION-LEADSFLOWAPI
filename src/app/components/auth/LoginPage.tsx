@@ -81,6 +81,21 @@ export default function LoginPage({ onSuccess, onSwitchToSignup, onForgotPasswor
   const verificationInputRef = useRef<HTMLInputElement>(null);
   const twoFAInputRef = useRef<HTMLInputElement>(null);
 
+  // Entrou pelo Google numa conta com 2FA: pedir o código (o App guardou o token temporário)
+  useEffect(() => {
+    let pending: string | null = null;
+    try {
+      pending = sessionStorage.getItem('leadflow_pending_2fa');
+      if (pending) sessionStorage.removeItem('leadflow_pending_2fa');
+    } catch { /* sem armazenamento */ }
+    if (!pending) return;
+    setTwoFATempToken(pending);
+    setTwoFACode('');
+    setTwoFAError(null);
+    setTwoFAStatus('idle');
+    setShow2FAModal(true);
+  }, []);
+
   // Add keyboard listener
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {

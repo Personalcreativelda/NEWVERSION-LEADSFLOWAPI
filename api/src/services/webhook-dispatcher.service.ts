@@ -1,4 +1,5 @@
 import { userWebhooksService, WebhookEventType, UserWebhook } from './user-webhooks.service';
+import { safeFetch } from '../utils/safe-fetch';
 
 interface WebhookPayload {
   event: WebhookEventType;
@@ -126,11 +127,13 @@ class WebhookDispatcher {
       const timeout = setTimeout(() => controller.abort(), 30000); // 30s timeout
 
       try {
-        const response = await fetch(webhook.url, {
+        // Só destinos públicos (o corpo da resposta fica nos registos que a conta lê)
+        const response = await safeFetch(webhook.url, {
           method: 'POST',
           headers,
           body: JSON.stringify(payload),
-          signal: controller.signal,
+          timeoutMs: 30_000,
+          maxBytes: 1024 * 1024,
         });
 
         clearTimeout(timeout);

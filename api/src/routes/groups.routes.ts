@@ -62,11 +62,18 @@ router.post('/sync', async (req, res) => {
     let channels: any[];
     if (channelId) {
       const ch = await channelsService.findById(channelId, userId);
-      // Se não encontrado por user_id, tentar sem restrição de user (setup partilhado)
+      // Se não é seu: só o canal do dono de uma equipa de que é membro ativo (setup partilhado).
+      // Antes procurava-se o canal sem dono e qualquer conta via os grupos e membros de outra.
       if (ch) {
         channels = [ch];
       } else {
-        const fallback = await query(`SELECT * FROM channels WHERE id = $1 AND type = 'whatsapp'`, [channelId]);
+        const fallback = await query(
+          `SELECT * FROM channels
+            WHERE id = $1 AND type = 'whatsapp'
+              AND user_id IN (SELECT w.owner_id FROM team_members tm JOIN workspaces w ON w.id = tm.workspace_id
+                               WHERE tm.user_id = $2 AND tm.status = 'active' AND tm.is_active = true)`,
+          [channelId, userId]
+        );
         channels = fallback.rows;
       }
     } else {
@@ -81,6 +88,9 @@ router.post('/sync', async (req, res) => {
            FROM channels ch
            INNER JOIN conversations c ON c.channel_id = ch.id
            WHERE c.user_id = $1 AND ch.type = 'whatsapp'
+             AND (ch.user_id = $1 OR ch.user_id IN (
+               SELECT w.owner_id FROM team_members tm JOIN workspaces w ON w.id = tm.workspace_id
+                WHERE tm.user_id = $1 AND tm.status = 'active' AND tm.is_active = true))
            LIMIT 20`,
           [userId]
         );

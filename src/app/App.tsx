@@ -60,6 +60,12 @@ if (CAPTURED_HASH.includes('oauth_callback') || CAPTURED_HASH.includes('access_t
       hashContent = hashContent.substring('oauth_callback&'.length);
     }
     const hashParams = new URLSearchParams(hashContent);
+    // Conta com 2FA que entrou pelo Google: a página de login pede o código
+    const pending2fa = hashParams.get('requires_2fa') === '1' ? hashParams.get('temp_token') : null;
+    if (pending2fa) {
+      try { sessionStorage.setItem('leadflow_pending_2fa', pending2fa); } catch { /* sem armazenamento */ }
+      window.history.replaceState({}, document.title, '/login');
+    }
     const accessToken = hashParams.get('access_token');
     const refreshToken = hashParams.get('refresh_token');
     const userBase64 = hashParams.get('user');

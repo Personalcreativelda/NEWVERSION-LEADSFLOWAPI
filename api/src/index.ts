@@ -28,6 +28,8 @@ import { storageCleanupService } from './services/storage-cleanup.service';
 import { sessionCleanupService } from './services/session-cleanup.service';
 import { diagnosticAlertService } from './services/diagnostic-alert.service';
 import { encryptExistingChannelSecrets } from './services/channel-secrets-migration.service';
+import { migrateEvolutionWebhooks } from './services/evolution-webhook.service';
+import { reRegisterTelegramWebhooks } from './services/telegram-webhook.service';
 import { redactCredentials } from './middleware/redact-credentials.middleware';
 import { ensureSessionsTable as ensureMetaOAuthSessions } from './services/meta-oauth.service';
 import { refreshExpiringInstagramTokens } from './services/instagram-oauth.service';
@@ -605,6 +607,10 @@ initDatabase().then(() => {
   campaignEngine.start();
   // Estado real dos WhatsApp por QR (deteta sessões terminadas no telemóvel)
   channelHealthService.start();
+  // Webhook da Evolution: passa as instâncias para o endereço com token (os pedidos sem token deixam de ser aceites)
+  setTimeout(() => { void migrateEvolutionWebhooks().catch((err) => console.error('[EvolutionWebhook] Migração:', err?.message)); }, 10_000).unref?.();
+  // Telegram: só o endereço com o token do bot é aceite — os bots antigos são registados de novo
+  setTimeout(() => { void reRegisterTelegramWebhooks().catch((err) => console.error('[TelegramWebhook] Registo:', err?.message)); }, 15_000).unref?.();
   // Estados do WhatsApp oficial que chegaram antes da mensagem
   cloudStatusWorker.start();
   metaConversionsWorker.start();

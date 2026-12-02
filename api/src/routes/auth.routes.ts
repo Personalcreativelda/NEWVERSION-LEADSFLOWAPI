@@ -20,6 +20,7 @@ import { notificationsService } from '../services/notifications.service';
 import { requireAuth, AuthenticatedRequest } from '../middleware/auth.middleware';
 import { clientIp, recordSecurityEvent } from '../services/security-events.service';
 import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
 import { config } from '../config/env';
 import { AIAssistantsService } from '../services/ai-assistants.service';
 import { DEFAULT_ONBOARDING_TEMPLATE } from './ai-assistants.routes';
@@ -87,18 +88,17 @@ router.get('/google/callback', async (req, res, next) => {
       return res.redirect(`${appUrl}/login?error=no_code`);
     }
 
-    // Validate state token for CSRF protection
-    if (state && typeof state === 'string') {
-      const stateValidation = googleOAuthService.validateState(state);
-      if (!stateValidation.valid) {
-        console.error('[Auth Google] Invalid state token');
-        recordAuthEvent({ type: 'oauth_failure', code: 'invalid_state' });
-        const appUrl = process.env.APP_URL || 'http://localhost:3000';
-        return res.redirect(`${appUrl}/login?error=invalid_state`);
-      }
-      if (stateValidation.redirectUrl && NATIVE_APP_REDIRECTS.includes(stateValidation.redirectUrl)) {
-        nativeRedirect = stateValidation.redirectUrl;
-      }
+    // state obrigatório (proteção CSRF). Antes, sem state o pedido seguia e um link com o código
+    // do atacante punha a vítima dentro da conta do atacante.
+    const stateValidation = typeof state === 'string' && state ? googleOAuthService.validateState(state) : { valid: false } as { valid: boolean; redirectUrl?: string };
+    if (!stateValidation.valid) {
+      console.error('[Auth Google] Invalid or missing state token');
+      recordAuthEvent({ type: 'oauth_failure', code: 'invalid_state' });
+      const appUrl = process.env.APP_URL || 'http://localhost:3000';
+      return res.redirect(`${appUrl}/login?error=invalid_state`);
+    }
+    if (stateValidation.redirectUrl && NATIVE_APP_REDIRECTS.includes(stateValidation.redirectUrl)) {
+      nativeRedirect = stateValidation.redirectUrl;
     }
 
     console.log('[Auth Google] Processing OAuth callback with code...');
@@ -107,7 +107,7 @@ router.get('/google/callback', async (req, res, next) => {
     const userData = await googleOAuthService.completeOAuthFlow(code);
 
     // Create or update user and get session
-    const authResult = await loginWithOAuth(userData);
+    const loginResult = await loginWithOAuth(userData);
 
     console.log('[Auth Google] User authenticated:', userData.email);
     recordAuthEvent({ type: 'oauth_success', detail: userData.email });
@@ -116,6 +116,15 @@ router.get('/google/callback', async (req, res, next) => {
     // This is secure because URL fragments are not sent to server in HTTP requests
     // FRONTEND_URL is where the dashboard/app is hosted (e.g., app.leadsflowapi.com)
     const frontendUrl = process.env.FRONTEND_URL || process.env.APP_URL || 'http://localhost:3000';
+
+    // Conta com 2FA: o painel pede o código (antes o login com Google saltava o 2FA)
+    if ('requires_2fa' in loginResult) {
+      const pending = new URLSearchParams({ requires_2fa: '1', temp_token: loginResult.temp_token });
+      return res.redirect(nativeRedirect
+        ? `${nativeRedirect}#oauth_callback&${pending.toString()}`
+        : `${frontendUrl}/#oauth_callback&${pending.toString()}`);
+    }
+    const authResult = loginResult;
 
     // Encode user data as base64url (URL-safe: no +, /, = that corrupt URLSearchParams)
     const userBase64 = Buffer.from(JSON.stringify(authResult.user)).toString('base64url');
@@ -156,38 +165,7 @@ router.get('/google/callback', async (req, res, next) => {
   }
 });
 
-// POST /auth/google/token - Exchange code for tokens (alternative for SPA)
-router.post('/google/token', async (req, res, next) => {
-  try {
-    const { code } = req.body;
-
-    if (!code) {
-      return res.status(400).json({ error: 'Authorization code is required' });
-    }
-
-    // Complete OAuth flow
-    const userData = await googleOAuthService.completeOAuthFlow(code);
-
-    // Create or update user and get session
-    const authResult = await loginWithOAuth(userData);
-
-    console.log('[Auth Google] User authenticated via token endpoint:', userData.email);
-
-    // 📝 Log activity
-    void activityService.logActivity({
-      userId: authResult.user.id,
-      type: 'login',
-      description: `Login via Google (Token): ${userData.email}`,
-      metadata: { provider: 'google', source: 'token_endpoint', ip: clientIp(req) }
-    });
-    recordSecurityEvent(req, { type: 'login_google', userId: authResult.user.id, email: userData.email });
-
-    return res.json(authResult);
-  } catch (error) {
-    console.error('[Auth Google] Token exchange error:', error);
-    return next(error);
-  }
-});
+// POST /auth/google/token foi retirado: trocava códigos do Google sem state (o painel não o usava).
 
 // GET /auth/google/url - Get OAuth URL without redirect (for popup/iframe flows)
 router.get('/google/url', async (req, res, next) => {
@@ -423,9 +401,15 @@ router.post('/password/update', requireAuth, async (req: AuthenticatedRequest, r
       return res.status(401).json({ error: 'Unauthorized' });
     }
 
-    const { password } = req.body || {};
-    if (!password) {
-      return res.status(400).json({ error: 'New password is required' });
+    const { password, currentPassword } = req.body || {};
+    if (!password || String(password).length < 8) {
+      return res.status(400).json({ error: 'A nova palavra-passe deve ter pelo menos 8 caracteres' });
+    }
+    // Palavra-passe atual obrigatória (como em /security/change-password). Antes bastava um token de
+    // acesso para pôr uma palavra-passe nova e, com ela, desligar o 2FA.
+    const row = (await dbQuery('SELECT password_hash FROM users WHERE id = $1', [user.id])).rows[0];
+    if (!currentPassword || !row?.password_hash || !(await bcrypt.compare(String(currentPassword), row.password_hash))) {
+      return res.status(400).json({ error: 'Palavra-passe atual incorreta' });
     }
 
     await updatePassword(user.id, password);

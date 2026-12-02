@@ -823,10 +823,16 @@ export const userApi = {
   },
 
   changePassword: async (currentPassword: string, newPassword: string) => {
-    return apiCall('/users/change-password', {
+    const response: any = await apiCall('/users/change-password', {
       method: 'POST',
       body: JSON.stringify({ currentPassword, newPassword }),
     }, true);
+    // As outras sessões terminam; esta continua com a sessão nova devolvida pela API
+    if (response?.session?.access_token) {
+      localStorage.setItem('leadflow_access_token', response.session.access_token);
+      if (response.session.refresh_token) localStorage.setItem('leadflow_refresh_token', response.session.refresh_token);
+    }
+    return response;
   },
 };
 

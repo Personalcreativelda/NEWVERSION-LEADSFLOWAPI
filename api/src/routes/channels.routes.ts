@@ -8,6 +8,9 @@ import { isValidE164 } from '../utils/phone-validation';
 import { validateChannelCredentials } from '../services/channel-validation.service';
 import { mergeCredentials } from '../utils/secret-box';
 import { channelHealthService } from '../services/channel-health.service';
+import { registerEvolutionWebhook } from '../services/evolution-webhook.service';
+import { instanceBelongsToAny, instanceBelongsToUser } from '../utils/evolution-instance';
+import { query } from '../database/connection';
 
 /**
  * Canal WhatsApp Business ligado com token (formulário manual): liga a app da LeadsFlow à conta
@@ -29,12 +32,40 @@ async function subscribeAppToWaba(wabaId: unknown, token: string) {
     }
 }
 
+/**
+ * A instância da Evolution (WhatsApp por QR) pode ser ligada por esta conta? Só as suas
+ * (leadflow_<id da conta>), as do dono de uma equipa de que é membro ativo, ou uma instância que
+ * a conta já tinha num canal (nomes antigos). Antes aceitava-se o nome de qualquer instância e uma
+ * conta ligava o WhatsApp de outra (contactos, grupos, envios a partir do número da vítima).
+ */
+async function canUseInstance(userId: string, instance: string): Promise<boolean> {
+    if (!instance) return false;
+    if (instanceBelongsToUser(instance, userId)) return true;
+    const owners = await query(
+        `SELECT w.owner_id FROM team_members tm JOIN workspaces w ON w.id = tm.workspace_id
+          WHERE tm.user_id = $1 AND tm.status = 'active' AND tm.is_active = true`,
+        [userId],
+    ).catch(() => ({ rows: [] as any[] }));
+    const ownerIds = owners.rows.map((r: any) => String(r.owner_id));
+    if (instanceBelongsToAny(instance, ownerIds)) return true;
+    const known = await query(
+        `SELECT 1 FROM channels
+          WHERE user_id = ANY($1::uuid[]) AND type = 'whatsapp'
+            AND (credentials->>'instance_id' = $2 OR credentials->>'instance_name' = $2)
+          LIMIT 1`,
+        [[userId, ...ownerIds], instance],
+    ).catch(() => ({ rows: [] as any[] }));
+    return known.rows.length > 0;
+}
+
 const router = Router();
 const channelsService = new ChannelsService();
 const whatsappService = new WhatsAppService();
 
 // ✅ Função helper para configurar webhook automaticamente na Evolution API
 async function configureWebhookForInstance(instanceId: string): Promise<void> {
+    // Endereço com token próprio da instância (o webhook sem token deixa de ser aceite)
+    if (await registerEvolutionWebhook(instanceId)) return;
     const webhookUrl = process.env.WEBHOOK_URL || process.env.API_URL || process.env.SERVICE_URL_API;
     const evolutionUrl = process.env.EVOLUTION_API_URL;
     const apiKey = process.env.EVOLUTION_API_KEY;
@@ -236,6 +267,9 @@ router.post('/', async (req, res, next) => {
             const instanceId = credentials?.instance_id || credentials?.instance_name;
             if (!instanceId) {
                 return res.status(400).json({ error: 'instance_id (or instance_name) is required for WhatsApp channels' });
+            }
+            if (!(await canUseInstance(user.id, String(instanceId)))) {
+                return res.status(403).json({ error: 'Esta ligação do WhatsApp não pertence à sua conta.' });
             }
             // Normalize credentials to include instance_id
             credentials.instance_id = instanceId;
@@ -551,6 +585,14 @@ router.put('/:id', async (req, res, next) => {
 
         // O app já não recebe os tokens: um segredo vazio no pedido mantém o guardado
         if (credentials !== undefined) changes.credentials = mergeCredentials(existing.credentials, credentials);
+        // Trocar a instância de um canal WhatsApp (QR): só para uma instância desta conta
+        if (existing.type === 'whatsapp' && changes.credentials) {
+            const before = existing.credentials?.instance_id || existing.credentials?.instance_name;
+            const after = changes.credentials.instance_id || changes.credentials.instance_name;
+            if (after && after !== before && !(await canUseInstance(user.id, String(after)))) {
+                return res.status(403).json({ error: 'Esta ligação do WhatsApp não pertence à sua conta.' });
+            }
+        }
 
         if (credentials !== undefined || status === 'active') {
             // Credenciais novas ou pedido para (re)ligar: só fica ligado se o fornecedor confirmar
@@ -605,6 +647,9 @@ router.post('/:id/link-instance', async (req, res, next) => {
         if (!channel) return res.status(404).json({ error: 'Channel not found' });
         if (channel.type !== 'whatsapp') {
             return res.status(400).json({ error: 'Este recurso só se aplica a canais WhatsApp (Evolution API)' });
+        }
+        if (!(await canUseInstance(user.id, instanceId))) {
+            return res.status(403).json({ error: 'Esta ligação do WhatsApp não pertence à sua conta.' });
         }
 
         // Evitar duplicidade: se outro canal já usa essa instância

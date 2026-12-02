@@ -74,6 +74,28 @@ export function checkMetaSignature(rawBody: Buffer | undefined, header: string |
   return 'invalid';
 }
 
+/** Ids de página/conta/número que podem escolher o canal num evento da Meta */
+export function routingIds(body: any): string[] {
+  const ids = new Set<string>();
+  const add = (v: unknown) => { if (v !== undefined && v !== null && String(v)) ids.add(String(v)); };
+  for (const entry of Array.isArray(body?.entry) ? body.entry : []) {
+    add(entry?.id);
+    for (const m of [...(Array.isArray(entry?.messaging) ? entry.messaging : []), ...(Array.isArray(entry?.standby) ? entry.standby : [])]) {
+      add(m?.recipient?.id);
+      add(m?.sender?.id);
+    }
+    for (const change of Array.isArray(entry?.changes) ? entry.changes : []) {
+      const value = change?.value || {};
+      add(value?.metadata?.phone_number_id);
+      add(value?.phone_number_id);
+      add(value?.waba_id);
+      add(value?.from?.id);
+      add(value?.recipient_id);
+    }
+  }
+  return [...ids];
+}
+
 /**
  * true = processar o evento. Recusa só quando a assinatura não confere E o evento é para
  * uma página/conta ligada pelo login da LeadsFlow (que tem de vir assinado por nós).
@@ -85,11 +107,18 @@ export async function acceptMetaWebhook(
   const check = checkMetaSignature(req.rawBody, req.headers['x-hub-signature-256']);
   if (check === 'valid' || check === 'unconfigured') return true;
 
-  const ids: string[] = (req.body?.entry || []).map((e: any) => String(e?.id || '')).filter(Boolean);
-  if (!ids.length) return check === 'missing';
+  // Todos os ids que os handlers usam para escolher o canal — não só entry.id. Antes só se
+  // verificava entry.id e o canal era escolhido por recipient.id / phone_number_id: um evento sem
+  // assinatura com outro entry.id chegava a um canal ligado pelo login (que exige assinatura).
+  const ids = routingIds(req.body);
+  if (!ids.length) return false;
   const result = await query(
     `SELECT 1 FROM channels
-     WHERE credentials->>$1 = ANY($2::text[])
+     WHERE (credentials->>$1 = ANY($2::text[])
+            OR credentials->>'page_id' = ANY($2::text[])
+            OR credentials->>'instagram_id' = ANY($2::text[])
+            OR credentials->>'waba_id' = ANY($2::text[])
+            OR credentials->>'phone_number_id' = ANY($2::text[]))
        AND credentials->>'connected_via' IN ('meta_oauth', 'meta_embedded_signup', 'instagram_login')
        AND status != 'deleted'
      LIMIT 1`,

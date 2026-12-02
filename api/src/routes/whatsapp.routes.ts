@@ -10,6 +10,8 @@ import { query } from '../database/connection';
 import { CampaignsService } from '../services/campaigns.service';
 import { campaignEngine, CampaignError } from '../services/campaign-engine.service';
 import { checkMessageLimit } from '../middleware/plan-enforcement.middleware';
+import { evolutionWebhookUrl, markEvolutionMigrated } from '../services/evolution-webhook.service';
+import { instanceBelongsToUser } from '../utils/evolution-instance';
 
 const router = Router();
 const whatsappService = new WhatsAppService();
@@ -25,16 +27,6 @@ const normalizePhoneToJid = (phone: string): string => {
   return `${digits}@s.whatsapp.net`;
 };
 
-// Helper function to generate instance name prefix from user ID
-const getUserInstancePrefix = (userId: string): string => {
-  return `leadflow_${userId.replace(/[^a-zA-Z0-9]/g, '_')}`;
-};
-
-// Helper function to check if an instance belongs to a user
-const instanceBelongsToUser = (instanceName: string, userId: string): boolean => {
-  const prefix = getUserInstancePrefix(userId);
-  return instanceName === prefix || instanceName.startsWith(`${prefix}_`);
-};
 
 // Apply auth middleware to all routes except /config (debug endpoint)
 router.use((req, res, next) => {
@@ -533,10 +525,15 @@ router.post('/disconnect/:instanceId', async (req, res, next) => {
   }
 });
 
-router.get('/instances', async (_req, res, next) => {
+router.get('/instances', async (req, res, next) => {
   try {
-    const result = await whatsappService.listInstances();
-    res.json(result);
+    // Só as instâncias desta conta (antes: todas as instâncias de todas as contas, com a chave global)
+    const userId = req.user?.id || '';
+    const result: any = await whatsappService.listInstances();
+    const list: any[] = Array.isArray(result) ? result : (result ? [result] : []);
+    const nameOf = (i: any) => String(i?.instance?.instanceName || i?.instanceName || i?.name || '');
+    const isAdmin = req.user?.role === 'admin';
+    res.json(isAdmin ? list : list.filter((i) => instanceBelongsToUser(nameOf(i), userId)));
   } catch (error) {
     next(error);
   }
@@ -604,7 +601,7 @@ router.get('/webhook-status/:instanceId', async (req, res, next) => {
 
     // Buscar configuração atual do webhook na Evolution API
     const webhookUrl = process.env.WEBHOOK_URL || process.env.API_URL || process.env.SERVICE_URL_API;
-    const expectedUrl = webhookUrl ? `${webhookUrl.replace(/\/$/, '')}/api/webhooks/evolution/messages` : null;
+    const expectedUrl = webhookUrl ? evolutionWebhookUrl(instanceId) : null;
 
     // Tentar buscar o webhook atual da Evolution API
     let currentWebhook = null;
@@ -695,9 +692,10 @@ router.post('/fix-webhook/:instanceId', async (req, res, next) => {
       });
     }
 
-    const fullWebhookUrl = `${webhookUrl.replace(/\/$/, '')}/api/webhooks/evolution/messages`;
+    // Endereço com token próprio da instância (evolution-webhook.service.ts)
+    const fullWebhookUrl = evolutionWebhookUrl(instanceId) || `${webhookUrl.replace(/\/$/, '')}/api/webhooks/evolution/messages`;
 
-    console.log('[WhatsApp Routes] Setting webhook URL:', fullWebhookUrl);
+    console.log('[WhatsApp Routes] Setting webhook for:', instanceId);
 
     // Configurar webhook na Evolution API com todos os eventos necessários
     const evolutionUrl = process.env.EVOLUTION_API_URL;
@@ -728,7 +726,6 @@ router.post('/fix-webhook/:instanceId', async (req, res, next) => {
       },
     };
 
-    console.log('[WhatsApp Routes] Webhook config:', JSON.stringify(webhookConfig));
 
     const response = await fetch(`${evolutionUrl}/webhook/set/${instanceId}`, {
       method: 'POST',
@@ -749,6 +746,7 @@ router.post('/fix-webhook/:instanceId', async (req, res, next) => {
         details: result,
       });
     }
+    await markEvolutionMigrated(instanceId);
 
     res.json({
       success: true,

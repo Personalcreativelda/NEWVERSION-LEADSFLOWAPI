@@ -117,11 +117,15 @@ export function isSamePhoneNumber(phone1: string | null, phone2: string | null):
 
   const clean1 = phone1.replace(/\D/g, '');
   const clean2 = phone2.replace(/\D/g, '');
+  // Sem dígitos não é um número (ex: id de visitante do widget, email): antes '' "terminava"
+  // qualquer número e um visitante anónimo passava por responsável das escaladas
+  if (!clean1 || !clean2) return false;
 
   // Comparação exata
   if (clean1 === clean2) return true;
 
-  // Fallback: se um termina com o outro (ex: "55" + "11999..." vs completo)
+  // Fallback: se um termina com o outro (ex: "55" + "11999..." vs completo) — só com pelo menos 8 dígitos
+  if (Math.min(clean1.length, clean2.length) < 8) return false;
   return clean1.endsWith(clean2) || clean2.endsWith(clean1);
 }
 

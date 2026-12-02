@@ -13,12 +13,21 @@
 //
 // No fim de cada chamada avisa a API (API_CALLBACK_URL) com a transcrição e a duração.
 import http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import { CallSession } from './call-session.js';
 import { AMBIENCE_TYPES, preview as previewAmbience } from './ambience.js';
 import { configureSounds, prepareSounds, prewarmSounds } from './ambience-sounds.js';
 
 const PORT = Number(process.env.PORT || 8090);
 const TOKEN = process.env.BRIDGE_TOKEN || '';
+
+/** Bearer igual ao BRIDGE_TOKEN (comparação em tempo constante; sem token configurado recusa tudo) */
+function validToken(header) {
+  if (!TOKEN || typeof header !== 'string') return false;
+  const got = Buffer.from(header);
+  const expected = Buffer.from(`Bearer ${TOKEN}`);
+  return got.length === expected.length && timingSafeEqual(got, expected);
+}
 const PUBLIC_IP = process.env.PUBLIC_IP || '';
 const PORT_MIN = Number(process.env.RTC_PORT_MIN || 10000);
 const PORT_MAX = Number(process.env.RTC_PORT_MAX || 10100);
@@ -101,7 +110,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/health') {
     return send(res, 200, { status: 'ok', calls: calls.size, publicIp: !!PUBLIC_IP });
   }
-  if (!TOKEN || req.headers.authorization !== `Bearer ${TOKEN}`) return send(res, 401, { error: 'unauthorized' });
+  if (!validToken(req.headers.authorization)) return send(res, 401, { error: 'unauthorized' });
 
   // Pré-visualização do som de fundo (o painel ouve o mesmo que o cliente vai ouvir)
   if (req.method === 'GET' && url.pathname === '/ambience/preview') {

@@ -1,5 +1,6 @@
 // Serviço de IA - suporta OpenAI, Gemini e Anthropic
 import { query } from '../database/connection';
+import { fetchMedia } from '../utils/safe-fetch';
 import * as zlib from 'zlib';
 
 export type AIProvider = 'openai' | 'gemini' | 'anthropic';
@@ -594,7 +595,7 @@ export class AIService {
     async transcribeAudio(audioUrl: string, apiKey: string): Promise<string> {
         try {
             console.log('[AIService] Baixando áudio para transcrição:', audioUrl);
-            const audioResponse = await fetch(audioUrl);
+            const audioResponse = await fetchMedia(audioUrl); // só destinos públicos ou o nosso armazenamento
             if (!audioResponse.ok) {
                 throw new Error(`Falha ao baixar áudio: ${audioResponse.statusText}`);
             }
@@ -707,7 +708,7 @@ export class AIService {
             }
         } else {
             try {
-                const imgRes = await fetch(imageUrl);
+                const imgRes = await fetchMedia(imageUrl);
                 if (imgRes.ok) {
                     imageMimeType = imgRes.headers.get('content-type')?.split(';')[0] || 'image/jpeg';
                     imageBase64 = Buffer.from(await imgRes.arrayBuffer()).toString('base64');
@@ -816,7 +817,7 @@ export class AIService {
                     ? Buffer.from(raw, 'base64')
                     : Buffer.from(decodeURIComponent(raw));
             } else {
-                const res = await fetch(fileUrl);
+                const res = await fetchMedia(fileUrl);
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 contentType = mimeType || res.headers.get('content-type') || 'application/octet-stream';
                 buffer = Buffer.from(await res.arrayBuffer());

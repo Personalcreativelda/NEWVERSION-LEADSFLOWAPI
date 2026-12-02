@@ -196,6 +196,26 @@ Há um emulador `Medium_Phone_API_37.0`.
   normal da API (ex.: instância do WhatsApp inexistente) é um erro como os outros — senão a fila
   reenviava para sempre.
 
+## Segurança (auditoria de 2026-12-01, relatório em `~/security-audit-skill/NEWVERSION-LEADSFLOWAPI/run-1`)
+
+- Webhooks nunca escolhem a conta por um campo do pedido sem prova do remetente:
+  - Evolution: endereço `/api/webhooks/evolution/messages/<token>` (HMAC do nome da instância,
+    `evolution-webhook.service.ts`, chave `EVOLUTION_WEBHOOK_SECRET` → `CHANNEL_SECRETS_KEY`). As instâncias são migradas
+    ao arrancar (`evolution_webhook_tokens`); sem token só passa para instâncias por migrar. Registar webhooks sempre
+    com `evolutionWebhookUrl()`/`registerEvolutionWebhook()`.
+  - Meta: `acceptMetaWebhook` verifica todos os ids que escolhem o canal (`routingIds`: entry, recipient, phone_number_id).
+  - Telegram: só `/telegram/<token do bot>`; os bots são registados de novo ao arrancar.
+  - Twilio: assinatura obrigatória (`validTwilioRequest`, endereço = `WEBHOOK_URL` + caminho).
+  - n8n: `/api/webhooks/n8n/*` só com `N8N_WEBHOOK_SECRET` no cabeçalho `x-n8n-secret` (sem ele: 404).
+- Endereços dados por utilizadores/webhooks: `safeFetch`/`fetchMedia` (`utils/safe-fetch.ts`, IP verificado na ligação
+  e em cada redirecionamento). Nunca `fetch(url)` direto com um URL que não seja nosso.
+- Instâncias da Evolution: `instanceBelongsToUser` (`utils/evolution-instance.ts`) em tudo o que recebe um nome de instância.
+- Conversas por id em rotas novas: mesma regra de acesso da caixa de entrada (dono, dono da equipa, espaço de trabalho).
+- Login: troca de palavra-passe → `passwordChanged()` (sessões terminam, tokens antigos deixam de valer por
+  `password_changed_at`); códigos de 6 dígitos com 5 tentativas; Google respeita o 2FA e exige `state`;
+  `email_proven` decide se uma conta pode ser ligada por email no login com Google.
+- Identificação no widget do site é declarada, não provada: `findOrCreateLead({ unverified: true })`.
+
 ## Recuperação da API (`api/src/services/health.service.ts`)
 
 - `/api/health` verifica a BD (`SELECT 1`, cache 5 s): 503 `SERVER_UNAVAILABLE` sem BD. `/health`

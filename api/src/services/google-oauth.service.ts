@@ -196,6 +196,10 @@ export class GoogleOAuthService {
     if (!userInfo.email) {
       throw new Error('Email não disponível na conta Google.');
     }
+    // Só emails confirmados pela Google entram numa conta (o email decide a que conta se liga)
+    if ((userInfo as any).verified_email === false || (userInfo as any).email_verified === false) {
+      throw new Error('O email desta conta Google não está confirmado.');
+    }
 
     return {
       email: userInfo.email,

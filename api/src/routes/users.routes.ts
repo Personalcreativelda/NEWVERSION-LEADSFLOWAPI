@@ -4,6 +4,7 @@ import type { AuthenticatedRequest } from '../middleware/auth.middleware';
 import { requireAuth, requireAdmin } from '../middleware/auth.middleware';
 import { getUserProfile, updateUserAvatar, updateUserProfile } from '../services/users.service';
 import { isValidTimezone, setUserTimezone, userTimezone } from '../utils/user-timezone';
+import { passwordChanged } from '../services/auth.service';
 
 const router = Router();
 const upload = multer({
@@ -130,6 +131,8 @@ router.post('/change-password', requireAuth, async (req: AuthenticatedRequest, r
       'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2',
       [newPasswordHash, req.user.id]
     );
+    // Outras sessões terminam; quem trocou recebe uma sessão nova para continuar dentro
+    const session = await passwordChanged(req.user.id, true);
 
     // Log password change in settings table (optional - don't fail if settings table doesn't exist)
     try {
@@ -147,7 +150,8 @@ router.post('/change-password', requireAuth, async (req: AuthenticatedRequest, r
 
     return res.json({
       success: true,
-      message: 'Password changed successfully'
+      message: 'Password changed successfully',
+      session,
     });
   } catch (error) {
     console.error('[Users] Error changing password:', error);

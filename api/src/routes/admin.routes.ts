@@ -884,8 +884,8 @@ router.post('/create-user', requireAuth, requireAdmin, async (req: Authenticated
     }
 
     const result = await query(
-      `INSERT INTO users (email, password_hash, name, email_verified, is_active, plan, plan_expires_at, plan_limits)
-       VALUES ($1, $2, $3, true, true, $4, $5,
+      `INSERT INTO users (email, password_hash, name, email_verified, email_proven, is_active, plan, plan_expires_at, plan_limits)
+       VALUES ($1, $2, $3, true, true, true, $4, $5,
          COALESCE(
            (SELECT limits FROM plans WHERE id = $6 AND is_active = true LIMIT 1),
            (SELECT limits FROM plans WHERE id = 'free' AND is_active = true LIMIT 1),

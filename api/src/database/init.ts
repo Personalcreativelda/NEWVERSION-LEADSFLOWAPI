@@ -657,6 +657,18 @@ const runPendingMigrations = async () => {
       CREATE INDEX IF NOT EXISTS idx_voice_callbacks_user ON voice_callbacks(user_id, status);
       ALTER TABLE voice_callbacks ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
       CREATE INDEX IF NOT EXISTS idx_voice_callbacks_list ON voice_callbacks((metadata->>'list_id')) WHERE source = 'list';
+      -- Instâncias da Evolution cujo webhook já usa o endereço com token (os pedidos sem token deixam de ser aceites)
+      CREATE TABLE IF NOT EXISTS evolution_webhook_tokens (
+        instance    VARCHAR(200) PRIMARY KEY,
+        migrated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      -- Segurança: data da última troca de palavra-passe (tokens emitidos antes deixam de valer)
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ;
+      -- Email provado (código de confirmação, recuperação ou login Google). As contas que já existiam
+      -- ficam marcadas como provadas; as novas começam por false até haver prova.
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS email_proven BOOLEAN;
+      UPDATE users SET email_proven = true WHERE email_proven IS NULL;
+      ALTER TABLE users ALTER COLUMN email_proven SET DEFAULT false;
       CREATE TABLE IF NOT EXISTS voice_ambience_sounds (
         name        VARCHAR(30) PRIMARY KEY,
         version     INTEGER NOT NULL,

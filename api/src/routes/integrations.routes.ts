@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware';
 import { LeadsService } from '../services/leads.service';
+import { assertPublicUrlSyntax, safeFetch } from '../utils/safe-fetch';
 
 const router = Router();
 const leadsService = new LeadsService();
@@ -34,11 +35,13 @@ const fetchWebhookData = async (url: string, body: Record<string, any>) => {
   const timeout = setTimeout(() => controller.abort(), 30000);
 
   const attempt = async (method: 'POST' | 'GET') => {
-    const response = await fetch(url, {
+    // Só destinos públicos (antes devolvia o corpo de serviços internos na mensagem de erro)
+    const response = await safeFetch(url, {
       method,
       headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
       body: method === 'POST' ? JSON.stringify(body) : undefined,
-      signal: controller.signal,
+      timeoutMs: 30_000,
+      maxBytes: 5 * 1024 * 1024,
     });
 
     if (!response.ok) {
@@ -91,6 +94,9 @@ router.post('/n8n/sync', async (req, res, next) => {
 
     if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
       return res.status(400).json({ error: 'Webhook URL must be HTTP or HTTPS' });
+    }
+    try { assertPublicUrlSyntax(webhookUrl); } catch {
+      return res.status(400).json({ error: 'Use um endereço público para o webhook' });
     }
 
     const body = {

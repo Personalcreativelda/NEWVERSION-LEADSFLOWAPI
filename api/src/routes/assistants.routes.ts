@@ -2,6 +2,7 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { authMiddleware } from '../middleware/auth.middleware';
+import { config } from '../config/env';
 import { AssistantsService } from '../services/assistants.service';
 import { AIService, getAvailableProviders } from '../services/ai.service';
 import { getStorageService } from '../services/storage.service';
@@ -37,7 +38,7 @@ router.get('/available', async (req, res) => {
             if (authHeader?.startsWith('Bearer ')) {
                 const jwt = await import('jsonwebtoken');
                 const token = authHeader.slice(7);
-                const decoded = jwt.default.verify(token, process.env.JWT_SECRET || 'secret') as any;
+                const decoded = jwt.default.verify(token, config.jwtSecret) as any;
                 userId = decoded.id || decoded.userId;
             }
         } catch { /* ignore auth errors for public endpoint */ }

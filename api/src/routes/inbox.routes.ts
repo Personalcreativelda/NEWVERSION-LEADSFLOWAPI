@@ -8,6 +8,15 @@ import { convertToM4a, isMetaFriendlyAudio } from '../utils/media-convert';
  * Destino aceite pelo /media-proxy além do armazenamento: hosts públicos (CDNs de
  * redes sociais, etc.) e a Evolution API. Bloqueia a rede interna.
  */
+function isEvolutionHost(raw: string): boolean {
+  try {
+    const evolutionHost = process.env.EVOLUTION_API_URL ? new URL(process.env.EVOLUTION_API_URL).hostname.toLowerCase() : '';
+    return !!evolutionHost && new URL(raw).hostname.toLowerCase() === evolutionHost;
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedProxyTarget(raw: string): boolean {
   let host: string;
   try {
@@ -34,6 +43,7 @@ function isAllowedProxyTarget(raw: string): boolean {
   return !isPrivate;
 }
 import { authMiddleware } from '../middleware/auth.middleware';
+import { safeFetch, UnsafeUrlError } from '../utils/safe-fetch';
 import { InboxService } from '../services/inbox.service';
 import { MessagesService } from '../services/messages.service';
 import { WhatsAppService } from '../services/whatsapp.service';
@@ -2701,7 +2711,7 @@ router.post('/conversations/:conversationIdOrJid/send-sticker', async (req, res,
 
 // Proxy de mídia: serve ficheiros do MinIO/storage através da API
 // Resolve problemas de CORS, Helmet CORP e URLs internas do MinIO
-// NÃO usa authMiddleware porque <img> tags não enviam Authorization headers
+// Fica atrás do authMiddleware do router (router.use mais acima): só contas com sessão.
 router.get('/media-proxy', async (req, res) => {
   try {
     const url = req.query.url as string;
@@ -2723,12 +2733,27 @@ router.get('/media-proxy', async (req, res) => {
 
     console.log('[Media Proxy] Fetching:', url.substring(0, 200));
 
-    const response = await fetch(url);
+    // Armazenamento e Evolution: pedido direto (sem seguir redirecionamentos). O resto só para
+    // destinos públicos verificados na ligação (antes um nome a apontar para um IP interno ou um
+    // redirecionamento levava o servidor a ler serviços internos).
+    let response: Response;
+    try {
+      response = isStorageUrl(url) || isEvolutionHost(url)
+        ? await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(20_000) })
+        : await safeFetch(url, { timeoutMs: 20_000, maxBytes: 30 * 1024 * 1024 });
+    } catch (err: any) {
+      if (err instanceof UnsafeUrlError) return res.status(403).json({ error: 'URL not allowed' });
+      throw err;
+    }
     if (!response.ok) {
-      return res.status(response.status).json({ error: 'Failed to fetch media' });
+      return res.status(response.status >= 400 ? response.status : 502).json({ error: 'Failed to fetch media' });
     }
 
     const contentType = response.headers.get('content-type') || 'application/octet-stream';
+    // Só mídia: nada de HTML/JS servido no domínio da API
+    if (!/^(image|audio|video)\//i.test(contentType) && !/^application\/(pdf|octet-stream)/i.test(contentType)) {
+      return res.status(415).json({ error: 'Unsupported media type' });
+    }
     const contentLength = response.headers.get('content-length');
 
     // Headers para permitir cross-origin embedding (override Helmet CORP)

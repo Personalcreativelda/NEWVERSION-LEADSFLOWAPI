@@ -202,6 +202,12 @@ export default function AccountSettingsPage({ user, onUpdateUser, initialTab, on
     try {
       const response = await fetch(getApiUrl('/security/change-password'), { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ currentPassword, newPassword }) });
       if (!response.ok) { const e = await response.json(); throw new Error(e.error || 'Erro ao alterar senha'); }
+      // As outras sessões terminam; esta continua com a sessão nova devolvida pela API
+      const data = await response.json().catch(() => null);
+      if (data?.session?.access_token) {
+        localStorage.setItem('leadflow_access_token', data.session.access_token);
+        if (data.session.refresh_token) localStorage.setItem('leadflow_refresh_token', data.session.refresh_token);
+      }
       setShowPasswordModal(false); setCurrentPassword(''); setNewPassword(''); setConfirmPassword('');
       toast.success('Palavra-passe alterada com sucesso', { description: 'Enviámos-lhe um email de confirmação.' });
     } catch (e: any) { toast.error(e.message || 'Erro ao alterar palavra-passe'); }

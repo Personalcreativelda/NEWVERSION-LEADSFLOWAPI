@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware';
 import { userWebhooksService, WEBHOOK_EVENTS } from '../services/user-webhooks.service';
+import { assertPublicUrlSyntax } from '../utils/safe-fetch';
 
 const router = Router();
 
@@ -78,9 +79,9 @@ router.post('/', authMiddleware, async (req, res) => {
 
     // Validar URL
     try {
-      new URL(url);
+      assertPublicUrlSyntax(url); // só endereços públicos (o servidor faz o pedido e guarda a resposta)
     } catch {
-      return res.status(400).json({ error: 'URL inválida' });
+      return res.status(400).json({ error: 'URL inválida ou interna: use um endereço público' });
     }
 
     if (!events || !Array.isArray(events) || events.length === 0) {
@@ -119,9 +120,9 @@ router.put('/:id', authMiddleware, async (req, res) => {
     // Validar URL se fornecida
     if (url) {
       try {
-        new URL(url);
+        assertPublicUrlSyntax(url);
       } catch {
-        return res.status(400).json({ error: 'URL inválida' });
+        return res.status(400).json({ error: 'URL inválida ou interna: use um endereço público' });
       }
     }
 

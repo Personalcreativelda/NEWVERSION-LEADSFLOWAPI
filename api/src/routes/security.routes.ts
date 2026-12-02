@@ -6,6 +6,7 @@ import * as speakeasy from 'speakeasy';
 import * as QRCode from 'qrcode';
 import * as crypto from 'crypto';
 import * as bcrypt from 'bcryptjs';
+import { passwordChanged } from '../services/auth.service';
 
 const router = Router();
 
@@ -341,6 +342,8 @@ router.post('/change-password', requireAuth, async (req: AuthenticatedRequest, r
       'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2',
       [newPasswordHash, req.user.id]
     );
+    // Outras sessões terminam; quem trocou recebe uma sessão nova para continuar dentro
+    const session = await passwordChanged(req.user.id, true);
 
     // Send confirmation email
     try {
@@ -390,6 +393,7 @@ router.post('/change-password', requireAuth, async (req: AuthenticatedRequest, r
     return res.json({
       success: true,
       message: 'Senha alterada com sucesso',
+      session,
     });
   } catch (error) {
     console.error('[Security] Error changing password:', error);
